@@ -2,6 +2,8 @@
 
 A Meta Ads operating system. It watches competitor ads and reels, finds the ideas rivals keep paying for, tells you which of your own ads to scale or cut, and writes new ones from facts you can prove.
 
+**[Try it live](https://magpie-ads.vercel.app)**: open the demo workspace, no password. Each visitor gets a private copy, deleted after a day.
+
 ![Dashboard: cost per purchase, budget split, decisions and every ad on one map](docs/dashboard.png)
 
 The demo workspace is a made-up brand, Garam, with made-up competitors and results.
