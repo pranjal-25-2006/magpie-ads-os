@@ -73,7 +73,7 @@ function Set_({ g, ratio, onChange }: { g: Generation; ratio: Ratio; onChange: (
   const n = g.evidence.competitor.length + g.evidence.own.length
   return (
     <section className="set">
-      <header><div><h2>{HOOK_LABEL[g.hook as Hook]} on {angleName(me.brand, g.angle).toLowerCase()}</h2><p>{g.audience && `For ${g.audience.toLowerCase()}. `}Written by {g.engine === 'Claude' ? 'Claude' : 'the built-in template writer'}, {new Date(g.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}.</p></div>
+      <header><div><h2>{HOOK_LABEL[g.hook as Hook]} on {angleName(me.brand, g.angle).toLowerCase()}</h2><p>{g.audience && `For ${g.audience.toLowerCase()}. `}{g.engine === 'Claude' ? 'Written by Claude, ' : 'Written '}{new Date(g.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}.</p></div>
         {sure ? <span className="row"><button className="danger" disabled={busy} onClick={() => run(async () => { await api('DELETE', `/studio/${g.id}`); await onChange() })}>Delete these {g.variants.length} ads</button><button className="quiet" onClick={() => setSure(false)}>Keep</button></span> : <button className="quiet" onClick={() => setSure(true)}>Delete set</button>}</header>{note}
       {n > 0 && <details><summary>Based on {plural(n, 'ad')}</summary><ul>
         {g.evidence.competitor.map((e) => <li key={e.id}>{e.label}, live {plural(e.days, 'day')}</li>)}
@@ -95,7 +95,7 @@ export function Studio() {
   const approved = data.generations.flatMap((g) => g.variants).filter((v) => v.status === 'approved').length
   return (
     <>
-      <header className="page"><div><h1>Ad studio</h1><p>{me.writer ? 'Claude writes from your facts, your results and the competitor ads that lasted.' : 'Claude is not connected, so the built-in template writer arranges your facts into ads.'}</p></div>
+      <header className="page"><div><h1>Ad studio</h1><p>{me.writer ? 'Claude writes from your facts, your results and the competitor ads that lasted.' : 'Turns your facts, angles and offer into ads you can edit, approve and export.'}</p></div>
         <p className="row"><Seg label="Ad size" value={ratio} onChange={setRatio} options={[['1:1', 'Square'], ['4:5', 'Feed 4:5'], ['9:16', 'Story 9:16']]} />
           <button disabled={!approved || busy} onClick={() => run(async () => host.save('launch-sheet.csv', await (await send('GET', '/studio/launch-sheet.csv')).blob()))}>Launch sheet ({approved})</button></p></header>
       <div className="studio">

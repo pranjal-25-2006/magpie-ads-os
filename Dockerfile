@@ -3,9 +3,9 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
-RUN npm run build && npm prune --omit=dev && mkdir -p data && chown node:node data
-ENV NODE_ENV=production DATABASE_PATH=/app/data/magpie.db
+RUN npm run build && npm prune --omit=dev
+# Pass DATABASE_URL (the Neon connection string) when you run the container.
+ENV NODE_ENV=production
 USER node
-VOLUME /app/data
 EXPOSE 8787
 CMD ["node", "--import", "tsx", "server/index.ts"]

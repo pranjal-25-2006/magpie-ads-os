@@ -1,9 +1,12 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
-import { viteSingleFile } from 'vite-plugin-singlefile'
 
 export default defineConfig({
   root: 'preview',
-  plugins: [react(), viteSingleFile()],
-  build: { outDir: '../dist-preview', emptyOutDir: true, target: 'es2023' },
+  base: './',
+  plugins: [react()],
+  build: {
+    outDir: '../dist-preview', emptyOutDir: true, target: 'es2023', modulePreload: false,
+    rollupOptions: { output: { entryFileNames: 'app.js', chunkFileNames: '[name].js', assetFileNames: '[name][extname]' } },
+  },
 })

@@ -22,13 +22,15 @@ Needs Node 22.13 or later.
 
 ```bash
 npm install
-cp .env.example .env   # every key is optional
+cp .env.example .env   # paste your Neon connection string into DATABASE_URL
 npm run dev            # http://localhost:5173
 ```
 
-For production, `npm run build && npm start` serves the app and API on port 8787, or use the Dockerfile. With `NODE_ENV=production` the session cookie is HTTPS only.
+No API keys are needed. Tables are created on the first start. With `DATABASE_URL` empty, development runs on a local Postgres kept in `data/pg`, with nothing to install.
 
-To turn on Claude, set `ANTHROPIC_API_KEY` in `.env`.
+For production, set `DATABASE_URL`, then `npm run build && npm start` serves the app and API on port 8787, or use the Dockerfile. With `NODE_ENV=production` the session cookie is HTTPS only.
+
+Magpie writes and explains ads with its own rules. To hand that job to Claude, set `ANTHROPIC_API_KEY`.
 
 ## How it decides
 
@@ -46,14 +48,15 @@ To turn on Claude, set `ANTHROPIC_API_KEY` in `.env`.
 
 ```
 src/core     Analysis, classifier, copy checks, ad drawing. Pure functions, no I/O.
-src/api      Hono API, SQLite schema, sessions, job queue, Meta client.
+src/api      Hono API, Postgres schema, sessions, job queue, Meta client.
 src/demo     Seed data, loaded through the same import path as real data.
-server       Node host: SQLite driver, Claude client, scheduler.
+server       Node host: Postgres driver, optional Claude client, scheduler.
 web          React app.
-preview      The same API and app running inside one HTML file.
+preview      The same API and app running in the browser, on Postgres compiled to WebAssembly.
 ```
 
 - Accounts use PBKDF2 passwords and hashed session tokens. Every query is scoped to a workspace, and a test checks one account cannot reach another's data.
+- The server never polls the database, so Neon can go to sleep when nobody is using it.
 - Syncs run from a database-backed queue, with growing delays on Meta throttling, and pick up again after a restart.
 - Meta access is read only. Nothing here can change or spend on an ad account.
 - One function draws every ad as SVG, so the app, the API and the PNG export match.
@@ -62,9 +65,9 @@ preview      The same API and app running inside one HTML file.
 
 - Meta's Ad Library API returns ordinary commercial ads only if they reached the EU or UK. For other markets, add ads by hand.
 - Competitor artwork is redrawn from the ad's words. The real artwork is one link away in Ad Library.
-- One server process and one SQLite file. More than one process would need a shared database and rate limiter.
+- Sign-in rate limits are counted per server process. Running several would need a shared limiter.
 - Approved ads leave as PNGs and a CSV. Publishing to Meta is not built.
 
 ## Tests
 
-`npm test` covers the statistics, classifier, CSV import, copy checks, Meta client and job retries against a fake Graph API, and the HTTP API end to end.
+`npm test` covers the statistics, classifier, CSV import, copy checks, Meta client and job retries against a fake Graph API, and the HTTP API end to end. It runs on Postgres in WebAssembly. To run it on a real server, set `TEST_DATABASE_URL`. **The tests empty that database**, so never point them at one you use.

@@ -7,7 +7,7 @@ const account = { email: 'Asha@Example.com', password: 'long enough password' }
 
 describe('accounts', () => {
   it('signs up, out and back in, ignoring email case', async () => {
-    const { client } = setup()
+    const { client } = await setup()
     const a = client()
     expect((await a('POST', '/auth/signup', account)).status).toBe(201)
     expect((await a('GET', '/me')).json.email).toBe('asha@example.com')
@@ -18,30 +18,30 @@ describe('accounts', () => {
     expect((await a('POST', '/auth/signup', account)).status).toBe(409)
   })
   it('stores neither the password nor the session token', async () => {
-    const { client, db } = setup()
+    const { client, db } = await setup()
     const r = await client()('POST', '/auth/signup', account)
     const token = r.headers.get('set-cookie')!.match(/=([0-9a-f]+)/)![1]
-    const dump = JSON.stringify([db.all('SELECT * FROM users'), db.all('SELECT * FROM sessions')])
+    const dump = JSON.stringify([await db.all('SELECT * FROM users'), await db.all('SELECT * FROM sessions')])
     expect(dump).not.toContain(account.password)
     expect(dump).not.toContain(token)
     expect(r.headers.get('set-cookie')).toMatch(/HttpOnly.*SameSite=Lax/)
   })
   it('limits password guessing', async () => {
-    const { client } = setup()
+    const { client } = await setup()
     const a = client()
     let last = 0
     for (let i = 0; i < 21; i++) last = (await a('POST', '/auth/login', { email: 'bad' })).status
     expect(last).toBe(429)
   })
   it('refuses a cross-site form post', async () => {
-    const { app } = setup()
+    const { app } = await setup()
     expect((await app.request('/api/auth/login', { method: 'POST', body: '{}', headers: { 'content-type': 'text/plain' } })).status).toBe(415)
   })
 })
 
 describe('demo workspace', () => {
   it('fills every screen', async () => {
-    const { client } = setup()
+    const { client } = await setup()
     const a = client()
     await a('POST', '/auth/demo', {})
     const today = (await a('GET', '/today')).json
@@ -54,19 +54,19 @@ describe('demo workspace', () => {
     expect(new Set(perf.ads.map((x: { verdict: string }) => x.verdict))).toEqual(new Set(['scale', 'keep', 'cut', 'learning']))
   })
   it('is removed once its session expires', async () => {
-    const { client, db } = setup()
+    const { client, db } = await setup()
     await client()('POST', '/auth/demo', {})
     await client()('POST', '/auth/signup', account)
-    sweep(db, new Date('2027-01-17T09:00:00Z'))
-    expect(db.all('SELECT * FROM workspaces')).toHaveLength(1)
-    expect(db.all('SELECT * FROM library_ads')).toHaveLength(0)
-    expect(db.all('SELECT * FROM metrics')).toHaveLength(0)
+    await sweep(db, new Date('2027-01-17T09:00:00Z'))
+    expect(await db.all('SELECT * FROM workspaces')).toHaveLength(1)
+    expect(await db.all('SELECT * FROM library_ads')).toHaveLength(0)
+    expect(await db.all('SELECT * FROM metrics')).toHaveLength(0)
   })
 })
 
 describe('workspaces are separate', () => {
   it('hides and protects one workspace from another', async () => {
-    const { client } = setup()
+    const { client } = await setup()
     const a = client()
     const b = client()
     await a('POST', '/auth/demo', {})
@@ -83,15 +83,16 @@ describe('workspaces are separate', () => {
       b('GET', `/variants/${gen.variants[0].id}/creative.svg`),
       b('PATCH', `/variants/${gen.variants[0].id}`, { status: 'approved' }),
       b('DELETE', `/studio/${gen.id}`),
+      b('GET', '/performance/not-an-id'),
       b('POST', '/library', { competitorId: lib.competitors[0].id, ad: { headline: 'x', body: 'x', format: 'image', startedOn: '2027-01-01', endedOn: null, variants: 1 } }),
     ])
-    expect(tries.map((t) => t.status)).toEqual(Array(8).fill(404))
+    expect(tries.map((t) => t.status)).toEqual(Array(9).fill(404))
   })
 })
 
 describe('own data', () => {
   it('goes from an empty account to a verdict through the CSV import', async () => {
-    const { client } = setup()
+    const { client } = await setup()
     const a = client()
     await a('POST', '/auth/signup', account)
     expect((await a('GET', '/today')).json.actions).toEqual([])
@@ -108,6 +109,32 @@ describe('own data', () => {
   })
 })
 
+describe('without Claude', () => {
+  it('still explains competitor ads and keeps the explanation', async () => {
+    const { client } = await setup()
+    const a = client()
+    await a('POST', '/auth/demo', {})
+    const ad = (await a('GET', '/library')).json.ads[0]
+    const made = (await a('POST', `/library/${ad.id}/teardown`, {})).json.teardown
+    expect(made.whyItWorks).toContain(`${ad.days} days`)
+    expect((await a('GET', `/library/${ad.id}/teardown`)).json.teardown).toEqual(made)
+  })
+})
+
+describe('changing the angles', () => {
+  it('re-reads the library but leaves labels a person set', async () => {
+    const { client } = await setup()
+    const a = client()
+    await a('POST', '/auth/demo', {})
+    const own = (await a('GET', '/performance')).json.ads[0]
+    await a('PATCH', `/performance/${own.id}`, { hook: 'founder', angle: 'home', format: 'ugc' })
+    await a('PUT', '/brand', { ...DEMO_BRAND, angles: [{ id: 'home', name: 'Home', keywords: [], pain: 'x', payoff: 'y' }, { id: 'truck', name: 'Trucks', keywords: ['truck'], pain: 'x', payoff: 'y' }] })
+    const ads = (await a('GET', '/library')).json.ads
+    expect(ads.filter((x: { angle: string }) => x.angle === 'truck')).toHaveLength(2)
+    expect((await a('GET', '/performance')).json.ads[0]).toMatchObject({ hook: 'founder', angle: 'home' })
+  })
+})
+
 describe('studio', () => {
   const brief = { hook: 'pain', angle: 'queue', audience: 'Office workers', direction: '', count: 2 }
   const draft = { headline: 'Hot at your desk', body: 'Plug in and eat.', cta: 'Shop now', template: 'hero', points: ['Heats in 30 minutes'], rationale: 'r' }
@@ -115,7 +142,7 @@ describe('studio', () => {
 
   it('gives Claude the evidence and keeps no more than asked', async () => {
     const prompts: string[] = []
-    const { client } = setup({ writer: () => fake([draft, draft, draft], prompts) })
+    const { client } = await setup({ writer: () => fake([draft, draft, draft], prompts) })
     const a = client()
     await a('POST', '/auth/demo', {})
     await a('POST', '/studio/generate', brief)
@@ -127,7 +154,7 @@ describe('studio', () => {
     expect(sent.our_past_ads.length).toBeGreaterThan(0)
   })
   it('will not approve an invented claim, and drops approval when an edit adds one', async () => {
-    const { client } = setup({ writer: () => fake([{ ...draft, body: 'Trusted by 50,000 offices.' }, draft]) })
+    const { client } = await setup({ writer: () => fake([{ ...draft, body: 'Trusted by 50,000 offices.' }, draft]) })
     const a = client()
     await a('POST', '/auth/demo', {})
     await a('POST', '/studio/generate', brief)

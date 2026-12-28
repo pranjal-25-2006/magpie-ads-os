@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { MetaClient, MetaError } from '../src/api/meta.ts'
 import { enqueue, enqueueDaily, runDue } from '../src/api/jobs.ts'
-import { ownAds, uid } from '../src/api/store.ts'
+import { ownAds } from '../src/api/store.ts'
 import { DEMO_BRAND } from '../src/demo/seed.ts'
 import { NOW, setup } from './helpers.ts'
 
@@ -48,39 +48,50 @@ describe('MetaClient', () => {
 })
 
 describe('jobs', () => {
-  function world() {
-    const { db } = setup()
-    db.run('INSERT INTO users VALUES (?,?,?,?)', 'u', 'a@b.c', 'x', NOW.toISOString())
-    db.run('INSERT INTO workspaces VALUES (?,?,?,0)', 'w', 'u', JSON.stringify(DEMO_BRAND))
-    const job = () => db.get<{ status: string; attempts: number; run_at: string; message: string }>('SELECT * FROM jobs ORDER BY rowid DESC LIMIT 1')!
+  const W = '00000000-0000-4000-8000-000000000001'
+  async function world() {
+    const { db } = await setup()
+    await db.run('INSERT INTO users VALUES ($1, $2, $3, $4)', W, 'a@b.c', 'x', NOW.toISOString())
+    await db.run('INSERT INTO workspaces VALUES ($1, $1, $2::jsonb, false)', W, JSON.stringify(DEMO_BRAND))
+    const job = async () => (await db.get<{ status: string; attempts: number; run_at: Date; message: string }>('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 1'))!
     return { db, job }
   }
+  const good = () => client((url) => url.pathname.endsWith('/ads') ? { body: { data: [] } } : { body: { data: [{ ad_id: '7', ad_name: 'Sick of plastic', date_start: '2027-01-10', spend: '5', impressions: '10' }] } })
   it('imports performance and stores it', async () => {
-    const { db, job } = world()
-    enqueue(db, 'w', 'performance', NOW)
-    await runDue(db, client((url) => url.pathname.endsWith('/ads') ? { body: { data: [] } } : { body: { data: [{ ad_id: '7', ad_name: 'Sick of plastic', date_start: '2027-01-10', spend: '5', impressions: '10' }] } }), () => NOW)
-    expect(job()).toMatchObject({ status: 'done' })
-    expect(ownAds(db, 'w')[0]).toMatchObject({ name: 'Sick of plastic', angle: 'steel', hook: 'pain' })
+    const { db, job } = await world()
+    await enqueue(db, W, 'performance', NOW)
+    expect(await runDue(db, good(), () => NOW)).toBeNull()
+    expect(await job()).toMatchObject({ status: 'done' })
+    expect((await ownAds(db, W))[0]).toMatchObject({ name: 'Sick of plastic', angle: 'steel', hook: 'pain' })
   })
   it('retries with growing delays, then gives up', async () => {
-    const { db, job } = world()
-    enqueue(db, 'w', 'performance', NOW)
+    const { db, job } = await world()
+    await enqueue(db, W, 'performance', NOW)
     const down = client(() => ({ status: 500, body: {} }))
     let t = NOW
     const waits: number[] = []
-    for (let i = 0; i < 4; i++) {
-      await runDue(db, down, () => t)
-      if (job().status === 'queued') { const next = new Date(job().run_at); waits.push((next.getTime() - t.getTime()) / 60_000); t = next }
+    for (let next: Date | null = NOW; next;) {
+      next = await runDue(db, down, () => t)
+      if (next) { waits.push((next.getTime() - t.getTime()) / 60_000); t = next }
     }
     expect(waits).toEqual([1, 4, 16])
-    expect(job()).toMatchObject({ status: 'failed', attempts: 4 })
+    expect(await job()).toMatchObject({ status: 'failed', attempts: 4 })
   })
-  it('does not stack duplicate or repeat daily jobs', () => {
-    const { db } = world()
-    expect(enqueue(db, 'w', 'library', NOW)).toBe(enqueue(db, 'w', 'library', NOW))
-    db.run("UPDATE jobs SET status = 'done'")
-    enqueueDaily(db, NOW, ['library'])
-    expect(db.all('SELECT 1 FROM jobs')).toHaveLength(1)
-    expect(uid()).not.toBe(uid())
+  it('does not stack duplicates or repeat daily jobs', async () => {
+    const { db } = await world()
+    const ids = await Promise.all([1, 2, 3].map(() => enqueue(db, W, 'library', NOW)))
+    expect(new Set(ids).size).toBe(1)
+    await db.run("UPDATE jobs SET status = 'done'")
+    await enqueueDaily(db, NOW, ['library'])
+    expect(await db.all('SELECT 1 FROM jobs')).toHaveLength(1)
+  })
+  it('takes over a job whose server stopped, but not one still running', async () => {
+    const { db, job } = await world()
+    await enqueue(db, W, 'performance', NOW)
+    await db.run("UPDATE jobs SET status = 'running', started_at = $1", NOW.toISOString())
+    const next = await runDue(db, good(), () => NOW)
+    expect((await job()).status).toBe('running')
+    await runDue(db, good(), () => next!)
+    expect((await job()).status).toBe('done')
   })
 })

@@ -1,8 +1,8 @@
 import { classify } from '../core/classify.ts'
 import type { ImportedDay } from '../core/csv.ts'
 import type { Brand, DayMetrics, Format, LibraryAd, OwnAd, Palette } from '../core/types.ts'
+import type { Db, Queries } from './db.ts'
 import type { ArchivedAd } from './meta.ts'
-import { tx, type Db } from './db.ts'
 
 export const uid = () => crypto.randomUUID()
 
@@ -13,53 +13,49 @@ export const EMPTY_BRAND: Brand = {
 
 export interface Workspace { id: string; brand: Brand; demo: boolean }
 
-export function workspaceOf(db: Db, userId: string): Workspace | undefined {
-  const w = db.get<{ id: string; brand: string; demo: number }>('SELECT id, brand, demo FROM workspaces WHERE user_id = ?', userId)
-  return w && { id: w.id, brand: { ...EMPTY_BRAND, ...JSON.parse(w.brand) }, demo: !!w.demo }
+export async function workspaceOf(db: Queries, userId: string): Promise<Workspace | undefined> {
+  const w = await db.get<Workspace>('SELECT id, brand, demo FROM workspaces WHERE user_id = $1', userId)
+  return w && { ...w, brand: { ...EMPTY_BRAND, ...w.brand } }
 }
 
 export interface Competitor { id: string; name: string; pageId: string | null; country: string; palette: Palette; syncedAt: string | null }
 
-export const competitors = (db: Db, ws: string): Competitor[] =>
-  db.all<{ id: string; name: string; page_id: string | null; country: string; palette: string; synced_at: string | null }>(
-    'SELECT id, name, page_id, country, palette, synced_at FROM competitors WHERE ws = ? ORDER BY name', ws)
-    .map((c) => ({ id: c.id, name: c.name, pageId: c.page_id, country: c.country, palette: JSON.parse(c.palette), syncedAt: c.synced_at }))
+export const competitors = (db: Queries, ws: string) =>
+  db.all<Competitor>('SELECT id, name, page_id AS "pageId", country, palette, synced_at AS "syncedAt" FROM competitors WHERE ws = $1 ORDER BY name', ws)
 
-export const libraryAds = (db: Db, ws: string): LibraryAd[] =>
-  db.all<Record<string, string | number | null>>(
-    'SELECT l.*, c.name AS competitor, c.palette FROM library_ads l JOIN competitors c ON c.id = l.competitor_id WHERE l.ws = ?', ws)
-    .map((r) => ({
-      id: r.id, competitorId: r.competitor_id, competitor: r.competitor, palette: JSON.parse(r.palette as string),
-      headline: r.headline, body: r.body, cta: r.cta, hook: r.hook, angle: r.angle, format: r.format,
-      evidence: JSON.parse(r.evidence as string), startedOn: r.started_on, endedOn: r.ended_on, variants: r.variants,
-      snapshotUrl: r.snapshot_url, saved: !!r.saved, note: r.note,
-    }) as LibraryAd)
+export const libraryAds = (db: Queries, ws: string) =>
+  db.all<LibraryAd>(`SELECT l.id, l.competitor_id AS "competitorId", c.name AS competitor, c.palette, l.headline, l.body, l.cta, l.hook, l.angle, l.format, l.evidence,
+    l.started_on AS "startedOn", l.ended_on AS "endedOn", l.variants, l.snapshot_url AS "snapshotUrl", l.saved, l.note
+    FROM library_ads l JOIN competitors c ON c.id = l.competitor_id WHERE l.ws = $1`, ws)
+
+// Rows are written in one statement each time: against a hosted database, a round trip per row would take minutes.
 
 /** Inserts or refreshes ads for one competitor. Saved flags, notes and teardowns survive a refresh. */
-export function upsertLibrary(db: Db, ws: string, brand: Brand, competitorId: string, ads: (ArchivedAd & { cta?: string })[]): { added: number; updated: number } {
-  let added = 0
-  tx(db, () => {
-    for (const ad of ads) {
-      const dna = classify(ad.headline, ad.body, brand.angles)
-      const known = db.get('SELECT 1 FROM library_ads WHERE competitor_id = ? AND external_id = ?', competitorId, ad.externalId)
-      if (!known) added++
-      db.run(`INSERT INTO library_ads (id, ws, competitor_id, external_id, headline, body, cta, hook, angle, format, evidence, started_on, ended_on, variants, snapshot_url)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT (competitor_id, external_id) DO UPDATE SET headline = excluded.headline, body = excluded.body, hook = excluded.hook, angle = excluded.angle,
-          evidence = excluded.evidence, ended_on = excluded.ended_on, variants = excluded.variants, snapshot_url = excluded.snapshot_url`,
-        uid(), ws, competitorId, ad.externalId, ad.headline, ad.body, ad.cta ?? 'Learn more', dna.hook, dna.angle, ad.format,
-        JSON.stringify(dna.evidence), ad.startedOn, ad.endedOn, ad.variants, ad.snapshotUrl)
+export async function upsertLibrary(db: Queries, ws: string, brand: Brand, competitorId: string, ads: (ArchivedAd & { cta?: string })[]): Promise<{ added: number; updated: number }> {
+  // Postgres refuses to update one row twice in a statement, so keep the last copy of a repeated ad.
+  const unique = [...new Map(ads.map((a) => [a.externalId, a])).values()]
+  const rows = unique.map((ad) => {
+    const dna = classify(ad.headline, ad.body, brand.angles)
+    return {
+      id: uid(), external_id: ad.externalId, headline: ad.headline, body: ad.body, cta: ad.cta ?? 'Learn more', hook: dna.hook, angle: dna.angle, format: ad.format,
+      evidence: dna.evidence, started_on: ad.startedOn, ended_on: ad.endedOn, variants: ad.variants, snapshot_url: ad.snapshotUrl,
     }
   })
-  return { added, updated: ads.length - added }
+  const out = await db.all<{ added: boolean }>(`INSERT INTO library_ads (id, ws, competitor_id, external_id, headline, body, cta, hook, angle, format, evidence, started_on, ended_on, variants, snapshot_url)
+    SELECT x.id, $1, $2, x.external_id, x.headline, x.body, x.cta, x.hook, x.angle, x.format, x.evidence, x.started_on, x.ended_on, x.variants, x.snapshot_url
+    FROM jsonb_to_recordset($3::jsonb) AS x(id uuid, external_id text, headline text, body text, cta text, hook text, angle text, format text, evidence jsonb, started_on date, ended_on date, variants integer, snapshot_url text)
+    ON CONFLICT (competitor_id, external_id) DO UPDATE SET headline = excluded.headline, body = excluded.body, hook = excluded.hook, angle = excluded.angle,
+      evidence = excluded.evidence, ended_on = excluded.ended_on, variants = excluded.variants, snapshot_url = excluded.snapshot_url
+    RETURNING xmax = 0 AS added`, ws, competitorId, JSON.stringify(rows))
+  const added = out.filter((r) => r.added).length
+  return { added, updated: out.length - added }
 }
 
-export const ownAds = (db: Db, ws: string): OwnAd[] =>
-  db.all<OwnAd & { dna_locked: number }>('SELECT id, name, campaign, headline, body, hook, angle, format, dna_locked FROM own_ads WHERE ws = ?', ws)
-    .map(({ dna_locked, ...r }) => ({ ...r, dnaLocked: !!dna_locked }))
+export const ownAds = (db: Queries, ws: string) =>
+  db.all<OwnAd>('SELECT id, name, campaign, headline, body, hook, angle, format, dna_locked AS "dnaLocked" FROM own_ads WHERE ws = $1', ws)
 
-export function metricsByAd(db: Db, ws: string): Map<string, DayMetrics[]> {
-  const rows = db.all<DayMetrics & { ad_id: string }>('SELECT m.* FROM metrics m JOIN own_ads o ON o.id = m.ad_id WHERE o.ws = ? ORDER BY m.date', ws)
+export async function metricsByAd(db: Queries, ws: string): Promise<Map<string, DayMetrics[]>> {
+  const rows = await db.all<DayMetrics & { ad_id: string }>('SELECT m.* FROM metrics m JOIN own_ads o ON o.id = m.ad_id WHERE o.ws = $1 ORDER BY m.date', ws)
   return Map.groupBy(rows, (r) => r.ad_id)
 }
 
@@ -67,39 +63,43 @@ const guessFormat = (name: string, day: ImportedDay): Format =>
   /ugc|creator/i.test(name) ? 'ugc' : /carousel/i.test(name) ? 'carousel' : day.plays3s > 0 ? 'video' : 'image'
 
 /** Re-importing a day replaces it, because Meta keeps revising recent days as late conversions arrive. */
-export function upsertPerformance(db: Db, ws: string, brand: Brand, days: ImportedDay[]): { ads: number; days: number } {
+export async function upsertPerformance(db: Db, ws: string, brand: Brand, days: ImportedDay[]): Promise<{ ads: number; days: number }> {
   const byAd = Map.groupBy(days, (d) => d.adId)
-  tx(db, () => {
-    for (const [externalId, rows] of byAd) {
-      const r = rows.find((x) => x.body || x.headline) ?? rows[0]
-      const video = rows.find((x) => x.plays3s > 0) ?? r
-      // Without ad copy, the ad name is the only text there is to classify.
-      const dna = classify(r.headline || r.adName, r.body, brand.angles)
-      db.run(`INSERT INTO own_ads (id, ws, external_id, name, campaign, headline, body, hook, angle, format) VALUES (?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT (ws, external_id) DO UPDATE SET name = excluded.name, campaign = excluded.campaign,
-          headline = CASE WHEN excluded.headline <> '' THEN excluded.headline ELSE headline END,
-          body = CASE WHEN excluded.body <> '' THEN excluded.body ELSE body END,
-          hook = CASE WHEN dna_locked OR (excluded.body = '' AND body <> '') THEN hook ELSE excluded.hook END,
-          angle = CASE WHEN dna_locked OR (excluded.body = '' AND body <> '') THEN angle ELSE excluded.angle END`,
-        uid(), ws, externalId, r.adName, r.campaign, r.headline, r.body, dna.hook, dna.angle, guessFormat(r.adName, video))
-      const id = db.get<{ id: string }>('SELECT id FROM own_ads WHERE ws = ? AND external_id = ?', ws, externalId)!.id
-      for (const d of rows)
-        db.run('INSERT OR REPLACE INTO metrics VALUES (?,?,?,?,?,?,?,?,?,?)', id, d.date, d.spend, d.impressions, d.reach, d.clicks, d.purchases, d.revenue, d.plays3s, d.thruplays)
-    }
+  const ads = [...byAd].map(([externalId, rows]) => {
+    const r = rows.find((x) => x.body || x.headline) ?? rows[0]
+    // Without ad copy, the ad name is the only text there is to classify.
+    const dna = classify(r.headline || r.adName, r.body, brand.angles)
+    return { id: uid(), external_id: externalId, name: r.adName, campaign: r.campaign, headline: r.headline, body: r.body, hook: dna.hook, angle: dna.angle, format: guessFormat(r.adName, rows.find((x) => x.plays3s > 0) ?? r) }
+  })
+  await db.tx(async (q) => {
+    const ids = new Map((await q.all<{ id: string; external_id: string }>(`INSERT INTO own_ads AS o (id, ws, external_id, name, campaign, headline, body, hook, angle, format)
+      SELECT x.id, $1, x.external_id, x.name, x.campaign, x.headline, x.body, x.hook, x.angle, x.format
+      FROM jsonb_to_recordset($2::jsonb) AS x(id uuid, external_id text, name text, campaign text, headline text, body text, hook text, angle text, format text)
+      ON CONFLICT (ws, external_id) DO UPDATE SET name = excluded.name, campaign = excluded.campaign,
+        headline = CASE WHEN excluded.headline <> '' THEN excluded.headline ELSE o.headline END,
+        body = CASE WHEN excluded.body <> '' THEN excluded.body ELSE o.body END,
+        hook = CASE WHEN o.dna_locked OR (excluded.body = '' AND o.body <> '') THEN o.hook ELSE excluded.hook END,
+        angle = CASE WHEN o.dna_locked OR (excluded.body = '' AND o.body <> '') THEN o.angle ELSE excluded.angle END
+      RETURNING id, external_id`, ws, JSON.stringify(ads))).map((r) => [r.external_id, r.id]))
+    const rows = [...new Map(days.map((d) => [`${d.adId}\n${d.date}`, d])).values()].map((d) => ({
+      ad_id: ids.get(d.adId), date: d.date, spend: d.spend, purchases: d.purchases, revenue: d.revenue,
+      impressions: Math.round(d.impressions), reach: Math.round(d.reach), clicks: Math.round(d.clicks), plays3s: Math.round(d.plays3s), thruplays: Math.round(d.thruplays),
+    }))
+    await q.run(`INSERT INTO metrics (ad_id, date, spend, impressions, reach, clicks, purchases, revenue, plays3s, thruplays)
+      SELECT x.ad_id, x.date, x.spend, x.impressions, x.reach, x.clicks, x.purchases, x.revenue, x.plays3s, x.thruplays
+      FROM jsonb_to_recordset($1::jsonb) AS x(ad_id uuid, date date, spend double precision, impressions integer, reach integer, clicks integer, purchases double precision, revenue double precision, plays3s integer, thruplays integer)
+      ON CONFLICT (ad_id, date) DO UPDATE SET spend = excluded.spend, impressions = excluded.impressions, reach = excluded.reach, clicks = excluded.clicks,
+        purchases = excluded.purchases, revenue = excluded.revenue, plays3s = excluded.plays3s, thruplays = excluded.thruplays`, JSON.stringify(rows))
   })
   return { ads: byAd.size, days: days.length }
 }
 
 /** Angles are the brand's own list, so changing it means reading every ad again. */
-export function reclassify(db: Db, ws: string, brand: Brand): void {
-  tx(db, () => {
-    for (const a of db.all<{ id: string; headline: string; body: string }>('SELECT id, headline, body FROM library_ads WHERE ws = ?', ws)) {
-      const d = classify(a.headline, a.body, brand.angles)
-      db.run('UPDATE library_ads SET hook = ?, angle = ?, evidence = ? WHERE id = ?', d.hook, d.angle, JSON.stringify(d.evidence), a.id)
-    }
-    for (const a of db.all<{ id: string; name: string; headline: string; body: string }>('SELECT id, name, headline, body FROM own_ads WHERE ws = ? AND dna_locked = 0', ws)) {
-      const d = classify(a.headline || a.name, a.body, brand.angles)
-      db.run('UPDATE own_ads SET hook = ?, angle = ? WHERE id = ?', d.hook, d.angle, a.id)
-    }
-  })
+export async function reclassify(db: Queries, ws: string, brand: Brand): Promise<void> {
+  const library = (await db.all<{ id: string; headline: string; body: string }>('SELECT id, headline, body FROM library_ads WHERE ws = $1', ws))
+    .map((a) => { const { hook, angle, evidence } = classify(a.headline, a.body, brand.angles); return { id: a.id, hook, angle, evidence } })
+  await db.run('UPDATE library_ads l SET hook = x.hook, angle = x.angle, evidence = x.evidence FROM jsonb_to_recordset($1::jsonb) AS x(id uuid, hook text, angle text, evidence jsonb) WHERE l.id = x.id', JSON.stringify(library))
+  const own = (await db.all<{ id: string; name: string; headline: string; body: string }>('SELECT id, name, headline, body FROM own_ads WHERE ws = $1 AND NOT dna_locked', ws))
+    .map((a) => { const { hook, angle } = classify(a.headline || a.name, a.body, brand.angles); return { id: a.id, hook, angle } })
+  await db.run('UPDATE own_ads o SET hook = x.hook, angle = x.angle FROM jsonb_to_recordset($1::jsonb) AS x(id uuid, hook text, angle text) WHERE o.id = x.id', JSON.stringify(own))
 }

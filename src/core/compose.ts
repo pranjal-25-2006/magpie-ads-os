@@ -92,6 +92,28 @@ export const teardownSchema = z.object({
 })
 export type Teardown = z.infer<typeof teardownSchema>
 
+const READING: Record<Hook, { why: string; who: string; beats: string[]; avoid: string }> = {
+  pain: { why: 'It names an annoyance the reader already has, so the first line needs no explaining.', who: 'People who live with the problem and have stopped noticing it.', beats: ['Name the annoyance', 'Show life without it', 'Point to the product'], avoid: 'Do not exaggerate the pain. If it is not familiar, the line falls flat.' },
+  question: { why: 'A question the reader can answer in a second pulls them into the next line.', who: 'People who have not looked for a fix yet.', beats: ['Ask', 'Let the answer sting a little', 'Offer another way'], avoid: 'Do not ask anything personal about the reader. Meta can reject it.' },
+  proof: { why: 'It opens with other people, which answers "does this work?" before it is asked.', who: 'People comparing options who need reassurance.', beats: ['Lead with the proof', 'Say what it proves', 'Ask for the sale'], avoid: 'Do not copy the numbers. Use only proof you can show.' },
+  comparison: { why: 'It puts the choice next to what the reader does today, so the gain is easy to see.', who: 'People who already use an alternative.', beats: ['Set the two side by side', 'Pick one difference that matters', 'Land on the better side'], avoid: 'Do not name a rival brand unless you can back up every line.' },
+  offer: { why: 'The deal gives a reason to act now.', who: 'People who already want it and are waiting.', beats: ['State the deal', 'Say what it applies to', 'Say when it ends'], avoid: 'Do not invent a deadline, and do not lean on discounts for people who have never heard of you.' },
+  demo: { why: 'Watching it work answers most questions without a claim.', who: 'People who doubt it is as simple as it sounds.', beats: ['Show the start', 'Show the one key moment', 'Show the result'], avoid: 'Do not explain what the picture already shows.' },
+  founder: { why: 'A person with a reason is easier to trust than a brand.', who: 'People who buy from makers and care where things come from.', beats: ['Say who is talking', 'Say what bothered them', 'Say what they made'], avoid: 'Do not borrow their story. Tell your own or skip this hook.' },
+  result: { why: 'It starts at the end, so the reader sees what they would get.', who: 'People who want the outcome more than the product.', beats: ['Show the after', 'Hint at the before', 'Credit the product'], avoid: 'Do not promise a result you cannot prove.' },
+}
+
+/** Explains a competitor ad from its hook, angle and run length, without a language model. */
+export function explain(brand: Brand, ad: { hook: Hook; angle: string; days: number; variants: number }): Teardown {
+  const r = READING[ad.hook]
+  const angle = brand.angles.find((a) => a.id === ad.angle)
+  const run = ad.days >= 30 ? `It has run ${ad.days} days in ${ad.variants} version${ad.variants === 1 ? '' : 's'}, which suggests they are happy to keep paying for it.` : `It has only run ${ad.days} day${ad.days === 1 ? '' : 's'}, so it is too early to read much into it.`
+  return {
+    whyItWorks: `${r.why} ${run}`, audience: r.who, structure: r.beats, avoid: r.avoid,
+    borrow: angle ? `Use the same opening on your own version of "${angle.name.toLowerCase()}": from ${angle.pain} to ${angle.payoff}.${brand.proofPoints[0] ? ` Support it with "${brand.proofPoints[0]}".` : ''}` : 'Use the same opening with one of your own facts.',
+  }
+}
+
 export interface Prompt { system: string; user: string }
 
 const brandFacts = (b: Brand) => ({

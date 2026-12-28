@@ -1,79 +1,78 @@
-export type Param = string | number | null
+export type Param = string | number | boolean | null | string[]
 
-/** The few calls the app needs from SQLite, so node:sqlite (server) and sql.js (browser preview) both fit. */
-export interface Db {
-  all<T>(sql: string, ...params: Param[]): T[]
-  get<T>(sql: string, ...params: Param[]): T | undefined
-  run(sql: string, ...params: Param[]): number
-  exec(sql: string): void
+/** What the app needs from Postgres. node-postgres (Neon) and PGlite (tests, preview, local runs) both provide it. */
+export interface Queries {
+  all<T>(sql: string, ...params: Param[]): Promise<T[]>
+  get<T>(sql: string, ...params: Param[]): Promise<T | undefined>
+  /** returns the number of rows changed */
+  run(sql: string, ...params: Param[]): Promise<number>
 }
-
-export function tx<T>(db: Db, fn: () => T): T {
-  db.exec('BEGIN')
-  try {
-    const out = fn()
-    db.exec('COMMIT')
-    return out
-  } catch (e) {
-    db.exec('ROLLBACK')
-    throw e
-  }
+export interface Db extends Queries {
+  /** runs several statements separated by semicolons, without parameters */
+  tx<T>(fn: (q: Queries & { exec(sql: string): Promise<void> }) => Promise<T>): Promise<T>
 }
 
 const MIGRATIONS = [`
-CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL);
-CREATE TABLE workspaces (id TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE, brand TEXT NOT NULL, demo INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE users (id uuid PRIMARY KEY, email text NOT NULL UNIQUE, password text NOT NULL, created_at timestamptz NOT NULL);
+CREATE TABLE sessions (token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE, expires_at timestamptz NOT NULL);
+CREATE INDEX sessions_user ON sessions (user_id);
+CREATE TABLE workspaces (id uuid PRIMARY KEY, user_id uuid NOT NULL UNIQUE REFERENCES users ON DELETE CASCADE, brand jsonb NOT NULL, demo boolean NOT NULL DEFAULT false);
 
 CREATE TABLE competitors (
-  id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, page_id TEXT, country TEXT NOT NULL DEFAULT 'IE', palette TEXT NOT NULL, synced_at TEXT);
-CREATE INDEX competitors_ws ON competitors(ws);
+  id uuid PRIMARY KEY, ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+  name text NOT NULL, page_id text, country text NOT NULL DEFAULT 'IE', palette jsonb NOT NULL, synced_at timestamptz);
+CREATE INDEX competitors_ws ON competitors (ws);
 
 CREATE TABLE library_ads (
-  id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  competitor_id TEXT NOT NULL REFERENCES competitors(id) ON DELETE CASCADE,
-  external_id TEXT NOT NULL, headline TEXT NOT NULL, body TEXT NOT NULL, cta TEXT NOT NULL,
-  hook TEXT NOT NULL, angle TEXT NOT NULL, format TEXT NOT NULL, evidence TEXT NOT NULL,
-  started_on TEXT NOT NULL, ended_on TEXT, variants INTEGER NOT NULL DEFAULT 1, snapshot_url TEXT,
-  saved INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', teardown TEXT,
+  id uuid PRIMARY KEY, ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+  competitor_id uuid NOT NULL REFERENCES competitors ON DELETE CASCADE,
+  external_id text NOT NULL, headline text NOT NULL, body text NOT NULL, cta text NOT NULL,
+  hook text NOT NULL, angle text NOT NULL, format text NOT NULL, evidence jsonb NOT NULL,
+  started_on date NOT NULL, ended_on date, variants integer NOT NULL DEFAULT 1, snapshot_url text,
+  saved boolean NOT NULL DEFAULT false, note text NOT NULL DEFAULT '', teardown jsonb,
   UNIQUE (competitor_id, external_id));
-CREATE INDEX library_ws ON library_ads(ws);
+CREATE INDEX library_ws ON library_ads (ws);
 
 CREATE TABLE own_ads (
-  id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  external_id TEXT NOT NULL, name TEXT NOT NULL, campaign TEXT NOT NULL, headline TEXT NOT NULL, body TEXT NOT NULL,
-  hook TEXT NOT NULL, angle TEXT NOT NULL, format TEXT NOT NULL, dna_locked INTEGER NOT NULL DEFAULT 0,
+  id uuid PRIMARY KEY, ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+  external_id text NOT NULL, name text NOT NULL, campaign text NOT NULL, headline text NOT NULL, body text NOT NULL,
+  hook text NOT NULL, angle text NOT NULL, format text NOT NULL, dna_locked boolean NOT NULL DEFAULT false,
   UNIQUE (ws, external_id));
 CREATE TABLE metrics (
-  ad_id TEXT NOT NULL REFERENCES own_ads(id) ON DELETE CASCADE, date TEXT NOT NULL,
-  spend REAL NOT NULL, impressions INTEGER NOT NULL, reach INTEGER NOT NULL, clicks INTEGER NOT NULL,
-  purchases REAL NOT NULL, revenue REAL NOT NULL, plays3s INTEGER NOT NULL, thruplays INTEGER NOT NULL,
-  PRIMARY KEY (ad_id, date)) WITHOUT ROWID;
+  ad_id uuid NOT NULL REFERENCES own_ads ON DELETE CASCADE, date date NOT NULL,
+  spend double precision NOT NULL, impressions integer NOT NULL, reach integer NOT NULL, clicks integer NOT NULL,
+  purchases double precision NOT NULL, revenue double precision NOT NULL, plays3s integer NOT NULL, thruplays integer NOT NULL,
+  PRIMARY KEY (ad_id, date));
 
 CREATE TABLE generations (
-  id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  hook TEXT NOT NULL, angle TEXT NOT NULL, audience TEXT NOT NULL, engine TEXT NOT NULL, evidence TEXT NOT NULL, created_at TEXT NOT NULL);
+  id uuid PRIMARY KEY, ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+  hook text NOT NULL, angle text NOT NULL, audience text NOT NULL, engine text NOT NULL, evidence jsonb NOT NULL, created_at timestamptz NOT NULL);
+CREATE INDEX generations_ws ON generations (ws, created_at DESC);
 CREATE TABLE variants (
-  id TEXT PRIMARY KEY, generation_id TEXT NOT NULL REFERENCES generations(id) ON DELETE CASCADE, position INTEGER NOT NULL,
-  headline TEXT NOT NULL, body TEXT NOT NULL, cta TEXT NOT NULL, template TEXT NOT NULL, points TEXT NOT NULL,
-  rationale TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft');
-CREATE INDEX variants_generation ON variants(generation_id);
+  id uuid PRIMARY KEY, generation_id uuid NOT NULL REFERENCES generations ON DELETE CASCADE, position integer NOT NULL,
+  headline text NOT NULL, body text NOT NULL, cta text NOT NULL, template text NOT NULL, points jsonb NOT NULL,
+  rationale text NOT NULL, status text NOT NULL DEFAULT 'draft');
+CREATE INDEX variants_generation ON variants (generation_id);
 
 CREATE TABLE jobs (
-  id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, run_at TEXT NOT NULL,
-  message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, finished_at TEXT);
-CREATE INDEX jobs_due ON jobs(status, run_at);
-CREATE TABLE dismissals (ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, key TEXT NOT NULL, until TEXT NOT NULL, PRIMARY KEY (ws, key));
+  id uuid PRIMARY KEY, ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+  kind text NOT NULL, status text NOT NULL, attempts integer NOT NULL DEFAULT 0, run_at timestamptz NOT NULL,
+  message text NOT NULL DEFAULT '', created_at timestamptz NOT NULL, started_at timestamptz, finished_at timestamptz);
+CREATE INDEX jobs_ws ON jobs (ws, created_at DESC);
+-- At most one open job of a kind per workspace, enforced here so two requests cannot race past a check.
+CREATE UNIQUE INDEX jobs_open ON jobs (ws, kind) WHERE status IN ('queued', 'running');
+CREATE TABLE dismissals (ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE, key text NOT NULL, until date NOT NULL, PRIMARY KEY (ws, key));
 `]
 
-export function migrate(db: Db): void {
-  db.exec('PRAGMA foreign_keys = ON')
-  const version = db.get<{ user_version: number }>('PRAGMA user_version')!.user_version
-  for (let i = version; i < MIGRATIONS.length; i++)
-    tx(db, () => {
-      db.exec(MIGRATIONS[i])
-      db.exec(`PRAGMA user_version = ${i + 1}`)
-    })
+/** Brings the schema up to date. The lock keeps two servers starting together from both applying a step. */
+export async function migrate(db: Db): Promise<void> {
+  await db.tx(async (q) => {
+    await q.run('SELECT pg_advisory_xact_lock(712044)')
+    await q.exec('CREATE TABLE IF NOT EXISTS magpie_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())')
+    const { v } = (await q.get<{ v: number }>('SELECT coalesce(max(version), 0)::int AS v FROM magpie_migrations'))!
+    for (let i = v; i < MIGRATIONS.length; i++) {
+      await q.exec(MIGRATIONS[i])
+      await q.run('INSERT INTO magpie_migrations (version) VALUES ($1)', i + 1)
+    }
+  })
 }

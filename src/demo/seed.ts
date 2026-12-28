@@ -121,16 +121,16 @@ export function demoPerformance(today: string): ImportedDay[] {
   })
 }
 
-export function seedDemo(db: Db, ws: string, today: string): void {
-  db.run('UPDATE workspaces SET brand = ? WHERE id = ?', JSON.stringify(DEMO_BRAND), ws)
+export async function seedDemo(db: Db, ws: string, today: string): Promise<void> {
+  await db.run('UPDATE workspaces SET brand = $1::jsonb WHERE id = $2', JSON.stringify(DEMO_BRAND), ws)
   for (const [name, palette] of Object.entries(RIVALS)) {
     const id = uid()
-    db.run('INSERT INTO competitors (id, ws, name, country, palette) VALUES (?,?,?,?,?)', id, ws, name, 'IE', JSON.stringify(palette))
-    upsertLibrary(db, ws, DEMO_BRAND, id, LIBRARY.filter((r) => r[0] === name).map(([, format, start, end, variants, headline, body, cta], i) => ({
+    await db.run('INSERT INTO competitors (id, ws, name, country, palette) VALUES ($1, $2, $3, $4, $5::jsonb)', id, ws, name, 'IE', JSON.stringify(palette))
+    await upsertLibrary(db, ws, DEMO_BRAND, id, LIBRARY.filter((r) => r[0] === name).map(([, format, start, end, variants, headline, body, cta], i) => ({
       externalId: `demo-${i}`, headline, body, cta, format, variants, startedOn: addDays(today, -start), endedOn: end === null ? null : addDays(today, -end), snapshotUrl: null,
     })))
   }
-  db.run("UPDATE library_ads SET saved = 1, note = 'Opens on the wait, not the product. Try with our desk shot.' WHERE ws = ? AND headline = 'Skip the queue'", ws)
-  db.run("UPDATE library_ads SET saved = 1 WHERE ws = ? AND headline IN ('My mother packed this', 'Hot food on the road')", ws)
-  upsertPerformance(db, ws, DEMO_BRAND, demoPerformance(today))
+  await db.run("UPDATE library_ads SET saved = true, note = 'Opens on the wait, not the product. Try with our desk shot.' WHERE ws = $1 AND headline = 'Skip the queue'", ws)
+  await db.run("UPDATE library_ads SET saved = true WHERE ws = $1 AND headline IN ('My mother packed this', 'Hot food on the road')", ws)
+  await upsertPerformance(db, ws, DEMO_BRAND, demoPerformance(today))
 }

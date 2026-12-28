@@ -93,7 +93,7 @@ export function Settings() {
       </form>
       <section className="band"><h2>Connections</h2>
         <ul className="plain conn">
-          <li><span><b>Claude</b> {me.writer ? 'Connected. Writes ads and explains competitor ads.' : 'Not connected. Set ANTHROPIC_API_KEY on the server.'}</span></li>
+          {me.writer && <li><span><b>Claude</b> Connected. Writes ads and explains competitor ads.</span></li>}
           <li><span><b>Meta Ad Library</b> {metaLibrary ? 'Connected. Checks each competitor with a page ID once a day.' : 'Not connected. Set META_ACCESS_TOKEN on the server. It covers ads that reached the EU or UK.'}</span>{metaLibrary && !me.demo && <button disabled={sync.busy || pending} onClick={() => start('library')}>Sync now</button>}</li>
           <li><span><b>Meta ad account</b> {metaAds ? 'Connected, read only. Results refresh once a day.' : 'Not connected. Set META_AD_ACCOUNT_ID on the server, or import a CSV.'}</span>{metaAds && !me.demo && <button disabled={sync.busy || pending} onClick={() => start('performance')}>Sync now</button>}</li>
         </ul>{sync.note}

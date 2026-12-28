@@ -48,7 +48,7 @@ export function AdDialog({ ad, onClose, onChange }: { ad: ScoredLibraryAd; onClo
           <p className="row">
             <button className="primary" onClick={() => go('studio', { hook: ad.hook, angle: ad.angle })}>Write our version</button>
             <button disabled={busy} onClick={() => run(async () => { await api('PATCH', `/library/${ad.id}`, { saved: !ad.saved }); onChange(); toast(ad.saved ? 'Removed from saved ads.' : 'Saved. Find it in Research.') })}>{ad.saved ? 'Remove from saved' : 'Save this ad'}</button>
-            {me.writer && <button disabled={busy} onClick={() => run(async () => setFresh((await api<{ teardown: Teardown }>('POST', `/library/${ad.id}/teardown`, {})).teardown))}>{busy ? 'Claude is reading' : t ? 'Explain again' : 'Explain with Claude'}</button>}
+            <button disabled={busy} onClick={() => run(async () => setFresh((await api<{ teardown: Teardown }>('POST', `/library/${ad.id}/teardown`, {})).teardown))}>{busy ? 'Reading the ad' : t ? 'Explain again' : 'Explain this ad'}</button>
           </p>
           {err}
           {t && <div className="teardown">

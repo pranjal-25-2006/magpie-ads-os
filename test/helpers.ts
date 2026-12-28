@@ -1,12 +1,15 @@
 import { createApp, type Deps } from '../src/api/app.ts'
-import { migrate } from '../src/api/db.ts'
-import { openDb } from '../server/node-db.ts'
+import { migrate, type Db } from '../src/api/db.ts'
 
 export const NOW = new Date('2027-01-15T09:00:00Z')
 
-export function setup(over: Partial<Deps> = {}) {
-  const db = openDb(':memory:')
-  migrate(db)
+// PGlite by default. Set TEST_DATABASE_URL to run the same tests over the real driver; that database is emptied.
+const url = process.env.TEST_DATABASE_URL
+const db: Db = url ? (await import('../server/postgres.ts')).openPostgres(url) : await (await import('../src/api/pglite.ts')).openPglite()
+await migrate(db)
+
+export async function setup(over: Partial<Deps> = {}) {
+  await db.run('DELETE FROM users')
   const app = createApp({ db, writer: () => null, connections: { metaLibrary: false, metaAds: false }, now: () => NOW, ...over })
   const client = () => {
     let cookie = ''

@@ -5,7 +5,7 @@ import { HTTPException } from 'hono/http-exception'
 import { secureHeaders } from 'hono/secure-headers'
 import { z } from 'zod'
 import { breakdown, fatigue, gapMap, nextActions, recentChanges, reportAds, scoreLibrary, topGaps, total } from '../core/analysis.ts'
-import { composeFromTemplates, teardownPrompt, teardownSchema, variantsPrompt, variantsSchema, type Prompt } from '../core/compose.ts'
+import { composeFromTemplates, explain, teardownPrompt, teardownSchema, variantsPrompt, variantsSchema, type Prompt, type Teardown } from '../core/compose.ts'
 import { renderCreative, RATIOS, type Ratio } from '../core/creative.ts'
 import { ImportError, parseCsv, parsePerformanceCsv, toCsv } from '../core/csv.ts'
 import { addDays, isDay, isoDay } from '../core/dates.ts'
@@ -13,7 +13,7 @@ import { checkCopy } from '../core/policy.ts'
 import { CTAS, FORMATS, HOOKS, HOOK_LABEL, TEMPLATES, type Brand, type VariantDraft } from '../core/types.ts'
 import { seedDemo } from '../demo/seed.ts'
 import { hashPassword, hashToken, newToken, RateLimit, verifyPassword } from './auth.ts'
-import { tx, type Db } from './db.ts'
+import type { Db } from './db.ts'
 import { enqueue, JOB_KINDS, type Job } from './jobs.ts'
 import * as store from './store.ts'
 
@@ -78,6 +78,8 @@ export function createApp(deps: Deps) {
   app.onError((e, c) => {
     if (e instanceof HTTPException) return c.json({ error: e.message || 'Request failed.' }, e.status)
     if (e instanceof ImportError) return c.json({ error: e.message }, 400)
+    // A malformed id in the address can match nothing.
+    if ((e as { code?: string }).code === '22P02') return c.json({ error: 'Not found.' }, 404)
     if (e instanceof WriterError) return c.json({ error: e.message }, 502)
     console.error(e)
     return c.json({ error: 'Something went wrong on the server.' }, 500)
@@ -88,27 +90,27 @@ export function createApp(deps: Deps) {
 
   async function startSession(c: Context, userId: string, days: number) {
     const token = newToken()
-    db.run('INSERT INTO sessions VALUES (?,?,?)', await hashToken(token), userId, new Date(now().getTime() + days * 86_400_000).toISOString())
+    await db.run('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)', await hashToken(token), userId, new Date(now().getTime() + days * 86_400_000).toISOString())
     setCookie(c, COOKIE, token, { httpOnly: true, sameSite: 'Lax', path: '/', secure: deps.secureCookies ?? false, maxAge: days * 86_400 })
   }
-  function createUser(email: string, password: string, brand: Brand, demo: boolean) {
+  async function createUser(email: string, password: string, brand: Brand, demo: boolean) {
     const userId = store.uid()
     const ws = store.uid()
-    tx(db, () => {
-      db.run('INSERT INTO users VALUES (?,?,?,?)', userId, email, password, now().toISOString())
-      db.run('INSERT INTO workspaces VALUES (?,?,?,?)', ws, userId, JSON.stringify(brand), demo ? 1 : 0)
+    await db.tx(async (q) => {
+      if (!await q.run('INSERT INTO users (id, email, password, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING', userId, email, password, now().toISOString()))
+        throw new HTTPException(409, { message: 'That email already has an account. Sign in instead.' })
+      await q.run('INSERT INTO workspaces (id, user_id, brand, demo) VALUES ($1, $2, $3::jsonb, $4)', ws, userId, JSON.stringify(brand), demo)
     })
     return { userId, ws }
   }
 
-  app.get('/health', (c) => { db.get('SELECT 1'); return c.json({ ok: true }) })
+  app.get('/health', async (c) => { await db.get('SELECT 1'); return c.json({ ok: true }) })
 
   app.post('/auth/signup', async (c) => {
     if (deps.allowSignup === false) throw new HTTPException(403, { message: 'Sign-up is closed on this server.' })
     if (!loginLimit.allow(ip(c))) throw new HTTPException(429, { message: 'Too many attempts. Try again in 15 minutes.' })
     const { email, password } = await read(c, credentials)
-    if (db.get('SELECT 1 FROM users WHERE email = ?', email)) throw new HTTPException(409, { message: 'That email already has an account. Sign in instead.' })
-    const { userId } = createUser(email, await hashPassword(password), store.EMPTY_BRAND, false)
+    const { userId } = await createUser(email, await hashPassword(password), store.EMPTY_BRAND, false)
     await startSession(c, userId, 30)
     return c.json({ ok: true }, 201)
   })
@@ -118,7 +120,7 @@ export function createApp(deps: Deps) {
   app.post('/auth/login', async (c) => {
     if (!loginLimit.allow(ip(c))) throw new HTTPException(429, { message: 'Too many attempts. Try again in 15 minutes.' })
     const { email, password } = await read(c, credentials.extend({ password: z.string().max(200) }))
-    const user = db.get<{ id: string; password: string }>('SELECT id, password FROM users WHERE email = ?', email)
+    const user = await db.get<{ id: string; password: string }>('SELECT id, password FROM users WHERE email = $1', email)
     const ok = await verifyPassword(password, user?.password ?? await (decoy ??= hashPassword(newToken())))
     if (!user || !ok) throw new HTTPException(401, { message: 'That email and password do not match.' })
     await startSession(c, user.id, 30)
@@ -128,15 +130,15 @@ export function createApp(deps: Deps) {
   /** Every visitor gets a private copy of the demo, removed by the server a day later. */
   app.post('/auth/demo', async (c) => {
     if (!demoLimit.allow(ip(c))) throw new HTTPException(429, { message: 'Too many demo workspaces from this address. Try again in an hour.' })
-    const { userId, ws } = createUser(`demo-${store.uid()}@demo.invalid`, '!', store.EMPTY_BRAND, true)
-    seedDemo(db, ws, today())
+    const { userId, ws } = await createUser(`demo-${store.uid()}@demo.invalid`, '!', store.EMPTY_BRAND, true)
+    await seedDemo(db, ws, today())
     await startSession(c, userId, 1)
     return c.json({ ok: true }, 201)
   })
 
   app.post('/auth/logout', async (c) => {
     const token = getCookie(c, COOKIE)
-    if (token) db.run('DELETE FROM sessions WHERE token_hash = ?', await hashToken(token))
+    if (token) await db.run('DELETE FROM sessions WHERE token_hash = $1', await hashToken(token))
     deleteCookie(c, COOKIE, { path: '/' })
     return c.json({ ok: true })
   })
@@ -145,8 +147,8 @@ export function createApp(deps: Deps) {
     let userId = deps.fixedUser
     const token = getCookie(c, COOKIE)
     if (!userId && token)
-      userId = db.get<{ user_id: string }>('SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?', await hashToken(token), now().toISOString())?.user_id
-    const ws = userId && store.workspaceOf(db, userId)
+      userId = (await db.get<{ user_id: string }>('SELECT user_id FROM sessions WHERE token_hash = $1 AND expires_at > $2', await hashToken(token), now().toISOString()))?.user_id
+    const ws = userId && await store.workspaceOf(db, userId)
     if (!userId || !ws) throw new HTTPException(401, { message: 'Sign in first.' })
     c.set('userId', userId)
     c.set('ws', ws)
@@ -155,39 +157,41 @@ export function createApp(deps: Deps) {
 
   // ---------- Shared reads ----------
 
-  const library = (ws: store.Workspace) => scoreLibrary(store.libraryAds(db, ws.id), today())
-  const reports = (ws: store.Workspace, days: number) =>
-    reportAds(store.ownAds(db, ws.id), store.metricsByAd(db, ws.id), ws.brand, addDays(today(), -days - 1), addDays(today(), -1))
+  const library = async (ws: store.Workspace) => scoreLibrary(await store.libraryAds(db, ws.id), today())
+  const results = async (ws: store.Workspace) => {
+    const [ads, metrics] = await Promise.all([store.ownAds(db, ws.id), store.metricsByAd(db, ws.id)])
+    return { metrics, over: (days: number) => reportAds(ads, metrics, ws.brand, addDays(today(), -days - 1), addDays(today(), -1)) }
+  }
   const useWriter = (ws: store.Workspace) => {
     const w = deps.writer()
     if (w && !aiLimit.allow(ws.id)) throw new HTTPException(429, { message: 'You have used this hour\'s Claude requests. Try again later.' })
     return w
   }
 
-  app.get('/me', (c) => {
+  app.get('/me', async (c) => {
     const { brand, demo } = c.get('ws')
-    const user = db.get<{ email: string }>('SELECT email FROM users WHERE id = ?', c.get('userId'))
+    const user = await db.get<{ email: string }>('SELECT email FROM users WHERE id = $1', c.get('userId'))
     return c.json({ email: demo ? 'Demo workspace' : user!.email, demo, brand, writer: deps.writer()?.label ?? null, connections: deps.connections, today: today() })
   })
 
   app.put('/brand', async (c) => {
     const ws = c.get('ws')
     const brand = await read(c, brandSchema)
-    db.run('UPDATE workspaces SET brand = ? WHERE id = ?', JSON.stringify(brand), ws.id)
-    if (JSON.stringify(brand.angles) !== JSON.stringify(ws.brand.angles)) store.reclassify(db, ws.id, brand)
+    await db.run('UPDATE workspaces SET brand = $1::jsonb WHERE id = $2', JSON.stringify(brand), ws.id)
+    if (JSON.stringify(brand.angles) !== JSON.stringify(ws.brand.angles)) await store.reclassify(db, ws.id, brand)
     return c.json({ brand })
   })
 
   // ---------- Today ----------
 
-  app.get('/today', (c) => {
+  app.get('/today', async (c) => {
     const ws = c.get('ws')
     const t = today()
-    const lib = library(ws)
-    const rep = reports(ws, 14)
-    const cells = gapMap(lib, reports(ws, 60), ws.brand.angles, ws.brand.targetCpa)
-    const hidden = new Set(db.all<{ key: string }>('SELECT key FROM dismissals WHERE ws = ? AND until > ?', ws.id, t).map((d) => d.key))
-    const all = [...store.metricsByAd(db, ws.id).values()].flat()
+    const [lib, own, dismissed] = await Promise.all([library(ws), results(ws), db.all<{ key: string }>('SELECT key FROM dismissals WHERE ws = $1 AND until > $2', ws.id, t)])
+    const rep = own.over(14)
+    const cells = gapMap(lib, own.over(60), ws.brand.angles, ws.brand.targetCpa)
+    const hidden = new Set(dismissed.map((d) => d.key))
+    const all = [...own.metrics.values()].flat()
     const between = (from: number, to: number) => all.filter((d) => d.date >= addDays(t, -from) && d.date <= addDays(t, -to))
     const byDay = Map.groupBy(between(45, 1), (d) => d.date)
     return c.json({
@@ -201,20 +205,21 @@ export function createApp(deps: Deps) {
 
   app.post('/actions/dismiss', async (c) => {
     const { key } = await read(c, z.object({ key: short(200).min(1) }))
-    db.run('INSERT OR REPLACE INTO dismissals VALUES (?,?,?)', c.get('ws').id, key, addDays(today(), 7))
+    await db.run('INSERT INTO dismissals (ws, key, until) VALUES ($1, $2, $3) ON CONFLICT (ws, key) DO UPDATE SET until = excluded.until', c.get('ws').id, key, addDays(today(), 7))
     return c.json({ ok: true })
   })
   app.post('/actions/restore', async (c) => {
     const { key } = await read(c, z.object({ key: short(200).min(1) }))
-    db.run('DELETE FROM dismissals WHERE ws = ? AND key = ?', c.get('ws').id, key)
+    await db.run('DELETE FROM dismissals WHERE ws = $1 AND key = $2', c.get('ws').id, key)
     return c.json({ ok: true })
   })
 
   // ---------- Competitors ----------
 
-  app.get('/library', (c) => {
+  app.get('/library', async (c) => {
     const ws = c.get('ws')
-    return c.json({ competitors: store.competitors(db, ws.id), ads: library(ws) })
+    const [competitors, ads] = await Promise.all([store.competitors(db, ws.id), library(ws)])
+    return c.json({ competitors, ads })
   })
 
   const competitorInput = z.object({
@@ -225,15 +230,15 @@ export function createApp(deps: Deps) {
   app.post('/competitors', async (c) => {
     const ws = c.get('ws')
     const input = await read(c, competitorInput)
-    const count = store.competitors(db, ws.id).length
+    const count = (await store.competitors(db, ws.id)).length
     if (count >= 25) throw new HTTPException(400, { message: 'You can track up to 25 competitors.' })
     const [ground, ink, accent] = COLOURS[count % COLOURS.length]
     const id = store.uid()
-    db.run('INSERT INTO competitors (id, ws, name, page_id, country, palette) VALUES (?,?,?,?,?,?)', id, ws.id, input.name, input.pageId, input.country, JSON.stringify(input.palette ?? { ground, ink, accent }))
+    await db.run('INSERT INTO competitors (id, ws, name, page_id, country, palette) VALUES ($1, $2, $3, $4, $5, $6::jsonb)', id, ws.id, input.name, input.pageId, input.country, JSON.stringify(input.palette ?? { ground, ink, accent }))
     return c.json({ id }, 201)
   })
-  app.delete('/competitors/:id', (c) => {
-    if (!db.run('DELETE FROM competitors WHERE id = ? AND ws = ?', c.req.param('id'), c.get('ws').id)) throw notFound('Competitor')
+  app.delete('/competitors/:id', async (c) => {
+    if (!await db.run('DELETE FROM competitors WHERE id = $1 AND ws = $2', c.req.param('id'), c.get('ws').id)) throw notFound('Competitor')
     return c.json({ ok: true })
   })
 
@@ -246,70 +251,69 @@ export function createApp(deps: Deps) {
   app.post('/library', async (c) => {
     const ws = c.get('ws')
     const { competitorId, ad } = await read(c, z.object({ competitorId: z.string(), ad: adInput }))
-    if (!store.competitors(db, ws.id).some((x) => x.id === competitorId)) throw notFound('Competitor')
+    if (!(await store.competitors(db, ws.id)).some((x) => x.id === competitorId)) throw notFound('Competitor')
     if (ad.startedOn > today()) throw new HTTPException(400, { message: 'The start date is in the future.' })
-    store.upsertLibrary(db, ws.id, ws.brand, competitorId, [{ ...ad, externalId: `manual:${store.uid()}`, snapshotUrl: null }])
+    await store.upsertLibrary(db, ws.id, ws.brand, competitorId, [{ ...ad, externalId: `manual:${store.uid()}`, snapshotUrl: null }])
     return c.json({ ok: true }, 201)
   })
 
   app.patch('/library/:id', async (c) => {
     const patch = await read(c, z.object({ saved: z.boolean().optional(), note: short(1000).optional() }))
-    const n = db.run('UPDATE library_ads SET saved = coalesce(?, saved), note = coalesce(?, note) WHERE id = ? AND ws = ?',
-      patch.saved === undefined ? null : Number(patch.saved), patch.note ?? null, c.req.param('id'), c.get('ws').id)
+    const n = await db.run('UPDATE library_ads SET saved = coalesce($1::boolean, saved), note = coalesce($2::text, note) WHERE id = $3 AND ws = $4',
+      patch.saved ?? null, patch.note ?? null, c.req.param('id'), c.get('ws').id)
     if (!n) throw notFound('Ad')
     return c.json({ ok: true })
   })
 
-  app.get('/library/:id/teardown', (c) => {
-    const row = db.get<{ teardown: string | null }>('SELECT teardown FROM library_ads WHERE id = ? AND ws = ?', c.req.param('id'), c.get('ws').id)
+  app.get('/library/:id/teardown', async (c) => {
+    const row = await db.get<{ teardown: Teardown | null }>('SELECT teardown FROM library_ads WHERE id = $1 AND ws = $2', c.req.param('id'), c.get('ws').id)
     if (!row) throw notFound('Ad')
-    return c.json({ teardown: row.teardown ? JSON.parse(row.teardown) : null })
+    return c.json({ teardown: row.teardown })
   })
   app.post('/library/:id/teardown', async (c) => {
     const ws = c.get('ws')
-    const ad = library(ws).find((a) => a.id === c.req.param('id'))
+    const ad = (await library(ws)).find((a) => a.id === c.req.param('id'))
     if (!ad) throw notFound('Ad')
     const writer = useWriter(ws)
-    if (!writer) throw new HTTPException(503, { message: 'Teardowns need Claude. Set ANTHROPIC_API_KEY on the server.' })
-    const teardown = await writer.json(teardownPrompt(ws.brand, ad), teardownSchema)
-    db.run('UPDATE library_ads SET teardown = ? WHERE id = ?', JSON.stringify(teardown), ad.id)
+    const teardown = writer ? await writer.json(teardownPrompt(ws.brand, ad), teardownSchema) : explain(ws.brand, ad)
+    await db.run('UPDATE library_ads SET teardown = $1::jsonb WHERE id = $2', JSON.stringify(teardown), ad.id)
     return c.json({ teardown })
   })
 
   // ---------- Research ----------
 
-  app.get('/research', (c) => {
+  app.get('/research', async (c) => {
     const ws = c.get('ws')
-    const lib = library(ws)
-    const cells = gapMap(lib, reports(ws, 60), ws.brand.angles, ws.brand.targetCpa)
+    const [lib, own] = await Promise.all([library(ws), results(ws)])
+    const cells = gapMap(lib, own.over(60), ws.brand.angles, ws.brand.targetCpa)
     return c.json({ cells, gaps: topGaps(cells), proven: lib.filter((a) => a.proven), saved: lib.filter((a) => a.saved) })
   })
 
   // ---------- Performance ----------
 
   const windowDays = (c: Context) => z.enum(['7', '14', '30', '60']).catch('30').transform(Number).parse(c.req.query('days'))
-  app.get('/performance', (c) => {
+  app.get('/performance', async (c) => {
     const ws = c.get('ws')
     const days = windowDays(c)
-    const ads = reports(ws, days)
+    const ads = (await results(ws)).over(days)
     const target = ws.brand.targetCpa
     return c.json({
       days, ads, total: total(ads.map((a) => ({ ...a.totals, date: '' }))),
       breakdown: { hook: breakdown(ads, 'hook', target), angle: breakdown(ads, 'angle', target), format: breakdown(ads, 'format', target) },
     })
   })
-  app.get('/performance/:id', (c) => {
+  app.get('/performance/:id', async (c) => {
     const ws = c.get('ws')
-    const ad = store.ownAds(db, ws.id).find((a) => a.id === c.req.param('id'))
+    const ad = (await store.ownAds(db, ws.id)).find((a) => a.id === c.req.param('id'))
     if (!ad) throw notFound('Ad')
-    const daily = store.metricsByAd(db, ws.id).get(ad.id) ?? []
+    const daily = (await store.metricsByAd(db, ws.id)).get(ad.id) ?? []
     return c.json({ ad, daily, fatigue: fatigue(daily) })
   })
   app.patch('/performance/:id', async (c) => {
     const ws = c.get('ws')
     const p = await read(c, z.object({ hook: z.enum(HOOKS), angle: z.string(), format: z.enum(FORMATS) }))
     if (!ws.brand.angles.some((a) => a.id === p.angle)) throw notFound('Angle')
-    if (!db.run('UPDATE own_ads SET hook = ?, angle = ?, format = ?, dna_locked = 1 WHERE id = ? AND ws = ?', p.hook, p.angle, p.format, c.req.param('id'), ws.id)) throw notFound('Ad')
+    if (!await db.run('UPDATE own_ads SET hook = $1, angle = $2, format = $3, dna_locked = true WHERE id = $4 AND ws = $5', p.hook, p.angle, p.format, c.req.param('id'), ws.id)) throw notFound('Ad')
     return c.json({ ok: true })
   })
   app.post('/performance/import', async (c) => {
@@ -317,31 +321,29 @@ export function createApp(deps: Deps) {
     const { csv } = await read(c, z.object({ csv: z.string().min(1) }))
     const rows = parsePerformanceCsv(csv)
     if (!rows.length) throw new ImportError(parseCsv(csv).length > 1 ? 'No row has an ad name.' : 'The file has a header but no rows.')
-    return c.json(store.upsertPerformance(db, ws.id, ws.brand, rows))
+    return c.json(await store.upsertPerformance(db, ws.id, ws.brand, rows))
   })
 
   // ---------- Studio ----------
 
-  interface VariantRow { id: string; generation_id: string; headline: string; body: string; cta: string; template: string; points: string; rationale: string; status: string }
+  interface VariantRow { id: string; generation_id: string; headline: string; body: string; cta: string; template: string; points: string[]; rationale: string; status: string }
   const variantOut = (v: VariantRow, brand: Brand) => {
-    const draft = { headline: v.headline, body: v.body, cta: v.cta, template: v.template, points: JSON.parse(v.points), rationale: v.rationale } as VariantDraft
+    const draft = { headline: v.headline, body: v.body, cta: v.cta, template: v.template, points: v.points, rationale: v.rationale } as VariantDraft
     return { id: v.id, status: v.status, ...draft, checks: checkCopy(draft, brand) }
   }
-  const myVariant = (c: Context<Env>, id: string) => {
-    const v = db.get<VariantRow>('SELECT v.* FROM variants v JOIN generations g ON g.id = v.generation_id WHERE v.id = ? AND g.ws = ?', id, c.get('ws').id)
+  const myVariant = async (c: Context<Env>, id: string) => {
+    const v = await db.get<VariantRow>('SELECT v.* FROM variants v JOIN generations g ON g.id = v.generation_id WHERE v.id = $1 AND g.ws = $2', id, c.get('ws').id)
     if (!v) throw notFound('Variant')
     return v
   }
-  interface GenRow { id: string; hook: string; angle: string; audience: string; engine: string; evidence: string; created_at: string }
+  interface GenRow { id: string; hook: string; angle: string; audience: string; engine: string; evidence: object; created_at: Date }
 
-  app.get('/studio', (c) => {
+  app.get('/studio', async (c) => {
     const ws = c.get('ws')
-    const gens = db.all<GenRow>('SELECT id, hook, angle, audience, engine, evidence, created_at FROM generations WHERE ws = ? ORDER BY created_at DESC, rowid DESC LIMIT 20', ws.id)
+    const gens = await db.all<GenRow>('SELECT id, hook, angle, audience, engine, evidence, created_at FROM generations WHERE ws = $1 ORDER BY created_at DESC LIMIT 20', ws.id)
+    const variants = Map.groupBy(await db.all<VariantRow>('SELECT * FROM variants WHERE generation_id = ANY($1::uuid[]) ORDER BY position', gens.map((g) => g.id)), (v) => v.generation_id)
     return c.json({
-      generations: gens.map((g) => ({
-        ...g, evidence: JSON.parse(g.evidence),
-        variants: db.all<VariantRow>('SELECT * FROM variants WHERE generation_id = ? ORDER BY position', g.id).map((v) => variantOut(v, ws.brand)),
-      })),
+      generations: gens.map((g) => ({ ...g, variants: (variants.get(g.id) ?? []).map((v) => variantOut(v, ws.brand)) })),
     })
   })
 
@@ -355,8 +357,9 @@ export function createApp(deps: Deps) {
 
     const near = <T extends { hook: string; angle: string }>(xs: T[]) =>
       xs.map((x) => ({ x, fit: Number(x.hook === input.hook) + Number(x.angle === input.angle) })).filter((y) => y.fit).sort((a, b) => b.fit - a.fit).map((y) => y.x)
-    const theirs = near(library(ws).filter((a) => a.proven)).slice(0, 5)
-    const ours = near(reports(ws, 60)).slice(0, 5)
+    const [lib, own] = await Promise.all([library(ws), results(ws)])
+    const theirs = near(lib.filter((a) => a.proven)).slice(0, 5)
+    const ours = near(own.over(60)).slice(0, 5)
     const evidence = {
       competitor: theirs.map((a) => ({ id: a.id, brand: a.competitor, headline: a.headline, body: a.body, days_running: a.days, versions: a.variants })),
       own: ours.map((a) => ({ id: a.id, name: a.name, headline: a.headline, verdict: a.verdict, cost_per_purchase: a.totals.cpa.value && Math.round(a.totals.cpa.value), tired: !!a.fatigue })),
@@ -369,10 +372,13 @@ export function createApp(deps: Deps) {
     if (!drafts.length) throw new WriterError('Claude returned no variants. Try again.')
 
     const id = store.uid()
-    tx(db, () => {
-      db.run('INSERT INTO generations VALUES (?,?,?,?,?,?,?,?)', id, ws.id, input.hook, input.angle, input.audience, writer?.label ?? 'Template writer',
+    await db.tx(async (q) => {
+      await q.run('INSERT INTO generations (id, ws, hook, angle, audience, engine, evidence, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)', id, ws.id, input.hook, input.angle, input.audience, writer?.label ?? 'Template writer',
         JSON.stringify({ competitor: theirs.map((a) => ({ id: a.id, label: `${a.competitor}: ${a.headline}`, days: a.days })), own: evidence.own.map(({ id, name, verdict }) => ({ id, label: name, verdict })) }), now().toISOString())
-      drafts.forEach((d, i) => db.run("INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,'draft')", store.uid(), id, i, d.headline, d.body, d.cta, d.template, JSON.stringify(d.points.slice(0, 3)), d.rationale))
+      await q.run(`INSERT INTO variants (id, generation_id, position, headline, body, cta, template, points, rationale)
+        SELECT x.id, $1, x.position, x.headline, x.body, x.cta, x.template, x.points, x.rationale
+        FROM jsonb_to_recordset($2::jsonb) AS x(id uuid, position integer, headline text, body text, cta text, template text, points jsonb, rationale text)`,
+        id, JSON.stringify(drafts.map((d, position) => ({ ...d, id: store.uid(), position, points: d.points.slice(0, 3) }))))
     })
     return c.json({ id }, 201)
   })
@@ -382,8 +388,8 @@ export function createApp(deps: Deps) {
     const patch = await read(c, z.object({
       headline: short(200).min(1), body: short(2000), cta: z.enum(CTAS), template: z.enum(TEMPLATES), points: list(3, 80), status: z.enum(['draft', 'approved', 'rejected']),
     }).partial())
-    const v = myVariant(c, c.req.param('id'))
-    const next: VariantRow = { ...v, ...patch, points: patch.points ? JSON.stringify(patch.points) : v.points }
+    const v = await myVariant(c, c.req.param('id'))
+    const next: VariantRow = { ...v, ...patch }
     const out = variantOut(next, ws.brand)
     const blocked = out.checks.find((x) => x.level === 'block')
     if (blocked) {
@@ -391,18 +397,18 @@ export function createApp(deps: Deps) {
       // An edit that breaks a rule cannot stay approved.
       if (next.status === 'approved') next.status = out.status = 'draft'
     }
-    db.run('UPDATE variants SET headline = ?, body = ?, cta = ?, template = ?, points = ?, status = ? WHERE id = ?', next.headline, next.body, next.cta, next.template, next.points, next.status, v.id)
+    await db.run('UPDATE variants SET headline = $1, body = $2, cta = $3, template = $4, points = $5::jsonb, status = $6 WHERE id = $7', next.headline, next.body, next.cta, next.template, JSON.stringify(next.points), next.status, v.id)
     return c.json({ variant: out })
   })
 
-  app.delete('/studio/:id', (c) => {
-    if (!db.run('DELETE FROM generations WHERE id = ? AND ws = ?', c.req.param('id'), c.get('ws').id)) throw notFound('Set')
+  app.delete('/studio/:id', async (c) => {
+    if (!await db.run('DELETE FROM generations WHERE id = $1 AND ws = $2', c.req.param('id'), c.get('ws').id)) throw notFound('Set')
     return c.json({ ok: true })
   })
 
-  app.get('/variants/:id/creative.svg', (c) => {
+  app.get('/variants/:id/creative.svg', async (c) => {
     const { brand, demo } = c.get('ws')
-    const v = variantOut(myVariant(c, c.req.param('id')), brand)
+    const v = variantOut(await myVariant(c, c.req.param('id')), brand)
     const ratio = c.req.query('ratio') ?? '1:1'
     if (!(ratio in RATIOS)) throw new HTTPException(400, { message: 'ratio must be 1:1, 4:5 or 9:16.' })
     c.header('Content-Type', 'image/svg+xml')
@@ -410,10 +416,10 @@ export function createApp(deps: Deps) {
     return c.body(renderCreative({ ...v, brand: brand.name, palette: brand.palette, productImage: brand.productImage, art: demo ? 'tiffin' : 'box' }, ratio as Ratio, v.id))
   })
 
-  app.get('/studio/launch-sheet.csv', (c) => {
+  app.get('/studio/launch-sheet.csv', async (c) => {
     const ws = c.get('ws')
-    const rows = db.all<VariantRow & { hook: keyof typeof HOOK_LABEL; angle: string }>(
-      "SELECT v.*, g.hook, g.angle FROM variants v JOIN generations g ON g.id = v.generation_id WHERE g.ws = ? AND v.status = 'approved' ORDER BY g.created_at DESC, v.position", ws.id)
+    const rows = await db.all<VariantRow & { hook: keyof typeof HOOK_LABEL; angle: string }>(
+      "SELECT v.*, g.hook, g.angle FROM variants v JOIN generations g ON g.id = v.generation_id WHERE g.ws = $1 AND v.status = 'approved' ORDER BY g.created_at DESC, v.position", ws.id)
     const angle = (id: string) => ws.brand.angles.find((a) => a.id === id)?.name ?? id
     c.header('Content-Type', 'text/csv; charset=utf-8')
     c.header('Content-Disposition', 'attachment; filename="launch-sheet.csv"')
@@ -425,14 +431,14 @@ export function createApp(deps: Deps) {
 
   // ---------- Syncs ----------
 
-  app.get('/jobs', (c) => c.json({
-    jobs: db.all<Job>('SELECT id, kind, status, attempts, message, created_at, finished_at FROM jobs WHERE ws = ? ORDER BY created_at DESC, rowid DESC LIMIT 15', c.get('ws').id),
+  app.get('/jobs', async (c) => c.json({
+    jobs: await db.all<Job>('SELECT id, kind, status, attempts, message, created_at, finished_at FROM jobs WHERE ws = $1 ORDER BY created_at DESC LIMIT 15', c.get('ws').id),
   }))
   app.post('/jobs', async (c) => {
     const { kind } = await read(c, z.object({ kind: z.enum(JOB_KINDS) }))
     const ws = c.get('ws')
     if (ws.demo) throw new HTTPException(400, { message: 'The demo workspace uses sample data, so it does not sync.' })
-    const id = enqueue(db, ws.id, kind, now())
+    const id = await enqueue(db, ws.id, kind, now())
     deps.onJob?.()
     return c.json({ id }, 202)
   })
@@ -441,7 +447,8 @@ export function createApp(deps: Deps) {
 }
 
 /** Clears expired sessions and demo workspaces nobody can sign in to any more. */
-export function sweep(db: Db, now: Date): void {
-  db.run('DELETE FROM sessions WHERE expires_at <= ?', now.toISOString())
-  db.run('DELETE FROM users WHERE id IN (SELECT user_id FROM workspaces WHERE demo = 1) AND id NOT IN (SELECT user_id FROM sessions)')
+export async function sweep(db: Db, now: Date): Promise<void> {
+  await db.run('DELETE FROM sessions WHERE expires_at <= $1', now.toISOString())
+  // An hour's grace, so a demo still being created is not taken for an abandoned one.
+  await db.run('DELETE FROM users u USING workspaces w WHERE w.user_id = u.id AND w.demo AND u.created_at < $1 AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = u.id)', new Date(now.getTime() - 3_600_000).toISOString())
 }
