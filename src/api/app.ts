@@ -32,6 +32,8 @@ export interface Deps {
   /** Signs every request in as this user. Only for the in-browser preview, which has no cookies. */
   fixedUser?: string
   allowSignup?: boolean
+  /** A public demo: the only way in is a private copy of the demo workspace. There are no accounts. */
+  demoOnly?: boolean
   onJob?: () => void
 }
 
@@ -105,8 +107,9 @@ export function createApp(deps: Deps) {
     return { userId, ws }
   }
 
-  app.get('/health', async (c) => { await db.get('SELECT 1'); return c.json({ ok: true }) })
+  app.get('/health', async (c) => { await db.get('SELECT 1'); return c.json({ ok: true, demo_only: !!deps.demoOnly }) })
 
+  if (deps.demoOnly) app.on('POST', ['/auth/signup', '/auth/login'], () => { throw new HTTPException(403, { message: 'This public demo has no accounts. Open the demo workspace instead.' }) })
   app.post('/auth/signup', async (c) => {
     if (deps.allowSignup === false) throw new HTTPException(403, { message: 'Sign-up is closed on this server.' })
     if (!loginLimit.allow(ip(c))) throw new HTTPException(429, { message: 'Too many attempts. Try again in 15 minutes.' })

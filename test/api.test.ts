@@ -168,3 +168,14 @@ describe('studio', () => {
     expect(svg.text).toContain('viewBox="0 0 1080 1920"')
   })
 })
+
+describe('public demo', () => {
+  it('gives each visitor a workspace of their own and has no accounts', async () => {
+    const { client, db } = await setup({ demoOnly: true, allowSignup: false })
+    const a = client(), b = client()
+    expect((await a('GET', '/health')).json.demo_only).toBe(true)
+    for (const path of ['/auth/signup', '/auth/login']) expect((await a('POST', path, account)).status).toBe(403)
+    for (const visitor of [a, b]) expect((await visitor('POST', '/auth/demo', {})).status).toBeLessThan(300)
+    expect(await db.all('SELECT id FROM users')).toHaveLength(2)
+  })
+})

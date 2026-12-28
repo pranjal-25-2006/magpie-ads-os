@@ -64,6 +64,16 @@ preview      The same API and app running in the browser, on Postgres compiled t
 - Meta access is read only. Nothing here can change or spend on an ad account.
 - One function draws every ad as SVG, so the app, the API and the PNG export match.
 
+## The public demo on Vercel
+
+1. Import this repository at [vercel.com/new](https://vercel.com/new). `vercel.json` sets the build, so leave the settings as they are.
+2. In the project, open Storage and create a new Neon database in Singapore. That adds `DATABASE_URL`.
+3. Redeploy.
+
+Each visitor gets a workspace of their own, deleted after a day, and there are no accounts. Use a database made for this and nothing else.
+
+`npm run build:vercel` makes the build and [`server/vercel.ts`](server/vercel.ts) is the function. The normal server doesn't use either.
+
 ## Limits
 
 - Meta's Ad Library API returns ordinary commercial ads only if they reached the EU or UK. For other markets, add ads by hand.
