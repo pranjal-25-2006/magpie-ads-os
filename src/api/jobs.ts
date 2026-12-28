@@ -1,9 +1,9 @@
 import { addDays, isoDay } from '../core/dates.ts'
 import type { Db } from './db.ts'
 import { MetaError, type MetaClient } from './meta.ts'
-import { competitors, EMPTY_BRAND, uid, upsertLibrary, upsertPerformance } from './store.ts'
+import { competitors, EMPTY_BRAND, uid, upsertLibrary, upsertPerformance, upsertReels } from './store.ts'
 
-export const JOB_KINDS = ['library', 'performance'] as const
+export const JOB_KINDS = ['library', 'performance', 'reels'] as const
 export type JobKind = (typeof JOB_KINDS)[number]
 export interface Job { id: string; kind: JobKind; status: 'queued' | 'running' | 'done' | 'failed'; attempts: number; message: string; created_at: string; finished_at: string | null }
 
@@ -34,6 +34,22 @@ async function perform(db: Db, meta: MetaClient, ws: string, kind: JobKind, now:
     const since = latest ? addDays(latest, -7) : addDays(today, -60)
     const r = await upsertPerformance(db, ws, brand, await meta.insights(since, today))
     return `Read ${r.days} ad-days across ${r.ads} ads since ${since}.`
+  }
+  if (kind === 'reels') {
+    const accounts = (await competitors(db, ws)).filter((c) => c.handle)
+    if (!accounts.length) return 'No competitor has an Instagram handle yet.'
+    let added = 0
+    const failed: string[] = []
+    for (const c of accounts) {
+      try {
+        added += (await upsertReels(db, ws, brand, c.id, await meta.reels(c.handle!))).added
+      } catch (e) {
+        // A renamed or personal account should not stop the others. A bad token or throttling should.
+        if (!(e instanceof MetaError) || !e.missing) throw e
+        failed.push(`@${c.handle}`)
+      }
+    }
+    return `${added} new reels from ${accounts.length - failed.length} accounts.${failed.length ? ` Not found as a business account: ${failed.join(', ')}.` : ''}`
   }
   const tracked = (await competitors(db, ws)).filter((c) => c.pageId)
   if (!tracked.length) return 'No competitor has a Facebook page ID yet.'

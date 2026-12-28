@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import type { AdReport } from '../src/core/analysis.ts'
 import { FORMATS, FORMAT_LABEL, HOOKS, HOOK_LABEL, type Format, type Hook } from '../src/core/types.ts'
-import { CpaRange, TimeChart } from './charts.tsx'
+import { CpaRange, Funnel, TimeChart } from './charts.tsx'
 import { api, useApi, type AdDetail, type PerformanceData } from './client.ts'
 import { count, day, money, pct, plural } from './format.ts'
-import { angleName, Creative, Dialog, Dna, Empty, Field, Load, Seg, useAction, useApp, VerdictTag, verdictLabel } from './ui.tsx'
+import { angleName, callOf, CallTag, Creative, Dialog, Dna, Empty, Field, Icon, Load, Panel, Seg, useAction, useApp } from './ui.tsx'
 
 function Import({ onClose, onDone }: { onClose: () => void; onDone: (message: string) => void }) {
   const { busy, run, note } = useAction()
@@ -40,7 +40,7 @@ function Detail({ report, onClose, onChange }: { report: AdReport; onClose: () =
       <div className="split">
         <div><Creative headline={report.headline || report.name} hook={report.hook} brand={me.brand.name} palette={me.brand.palette} image={me.brand.productImage} /><p className="fine">Layout redrawn from the ad's words.</p><p className="copy">{report.body}</p></div>
         <div>
-          <p><VerdictTag v={report.verdict} tired={!!report.fatigue} /> {report.reason}</p>
+          <p><CallTag call={callOf(report)} /> {report.reason}</p>
           {data?.fatigue && <p><b>Wearing out.</b> Click rate fell {pct(data.fatigue.drop, 0)} since its first week. {' '}<button onClick={() => go('studio', { hook: report.hook, angle: report.angle })}>Make a fresh version</button></p>}
           <dl><dt>Spend</dt><dd>{money(t.spend, currency)}</dd><dt>Purchases</dt><dd>{count(t.purchases)}</dd><dt>Click rate</dt><dd>{pct(t.ctr, 2)}</dd><dt>Clicks that buy</dt><dd>{pct(t.cvr)}</dd><dt>Return on spend</dt><dd>{t.roas === null ? 'n/a' : `${t.roas.toFixed(2)}x`}</dd>
             {t.hookRate !== null && <><dt>Stopped to watch</dt><dd>{pct(t.hookRate, 0)}<small>3-second plays out of impressions</small></dd><dt>Kept watching</dt><dd>{pct(t.holdRate, 0)}<small>ThruPlays out of 3-second plays</small></dd></>}</dl>
@@ -61,12 +61,12 @@ function Detail({ report, onClose, onChange }: { report: AdReport; onClose: () =
 }
 
 export function Performance() {
-  const { me, toast } = useApp()
+  const { me, seed, toast } = useApp()
   const { currency, targetCpa } = me.brand
   const [days, setDays] = useState<'7' | '14' | '30' | '60'>('30')
   const [by, setBy] = useState<'hook' | 'angle' | 'format'>('hook')
   const [importing, setImporting] = useState(false)
-  const [open, setOpen] = useState<string | null>(null)
+  const [open, setOpen] = useState<string | null>(seed?.ad ?? null)
   const { data, error, stale, reload } = useApi<PerformanceData>(`/performance?days=${days}`)
   if (!data) return <Load error={error} retry={reload} />
   const label = (k: string) => (by === 'hook' ? HOOK_LABEL[k as Hook] : by === 'angle' ? angleName(me.brand, k) : FORMAT_LABEL[k as Format])
@@ -78,9 +78,16 @@ export function Performance() {
     <>
       <header className="page">
         <div><h1>{best ? `${label(best.key)} ads sell for the least` : 'Your ads'}</h1><p>Bars show where each ad's cost per purchase probably sits. An ad is only called when its whole bar is on one side of the target.</p></div>
-        <p className="row"><Seg label="Period" value={days} onChange={setDays} options={[['7', '7 days'], ['14', '14 days'], ['30', '30 days'], ['60', '60 days']]} /><button onClick={() => setImporting(true)}>Import results</button></p>
+        <p className="row"><Seg label="Period" value={days} onChange={setDays} options={[['7', '7 days'], ['14', '14 days'], ['30', '30 days'], ['60', '60 days']]} /><button onClick={() => setImporting(true)}><Icon name="upload" />Import results</button></p>
       </header>
-      {!data.ads.length ? <Empty title="No results in this period"><p>Import a CSV from Ads Manager, or connect Meta in Settings and results arrive each day.</p><button className="primary" onClick={() => setImporting(true)}>Import results</button></Empty> : <div className={stale ? 'stale' : ''}>
+      {!data.ads.length ? <Empty title="No results in this period"><p>Import a CSV from Ads Manager, or connect Meta in Settings and results arrive each day.</p><button className="primary" onClick={() => setImporting(true)}>Import results</button></Empty> : <div className={`board${stale ? ' stale' : ''}`}>
+        <Panel title="From view to sale" sub={`All ads, last ${data.days} days`} className="third"><Funnel currency={me.brand.currency} t={data.total} /></Panel>
+        <Panel title={`Cost per purchase, by ${by}`} sub="The bar is the likely range, the line is your target" className="two-thirds" action={<Seg label="Group by" value={by} onChange={setBy} options={[['hook', 'Hook'], ['angle', 'Angle'], ['format', 'Format']]} />}>
+          <div className="scroll"><table className="data"><thead><tr><th>{by === 'hook' ? 'Hook' : by === 'angle' ? 'Angle' : 'Format'}</th><th>Spend</th><th>Sales</th><th>Each</th><th className="wide">Likely range</th><th>Call</th></tr></thead>
+            <tbody>{rows.map((r) => <tr key={r.key}><th scope="row">{label(r.key)}<small>{plural(r.ads, 'ad')}</small></th><td>{money(r.totals.spend, currency, true)}</td><td>{count(r.totals.purchases)}</td><td><b>{money(r.totals.cpa.value, currency)}</b></td><td><CpaRange t={r.totals} target={targetCpa} max={max} currency={currency} /></td><td><CallTag call={r.verdict} /></td></tr>)}</tbody></table></div>
+          <p className="fine">Ranges are 90% intervals from purchase counts. Audience and budget differ between groups, so treat this as a lead, not a test result.</p>
+        </Panel>
+        <section className="panel full" aria-label="Ads">
         <div className="ads" role="table" aria-label="Ads by spend">
           <div className="ads-head" role="row"><span role="columnheader">Ad</span><span role="columnheader">Spend</span><span role="columnheader">Cost per purchase</span><span role="columnheader" className="axis"><em style={{ left: `${(targetCpa / max) * 100}%` }}>Target {money(targetCpa, currency)}</em></span><span role="columnheader">Call</span></div>
           {data.ads.map((a) => (
@@ -90,15 +97,10 @@ export function Performance() {
               <span role="cell" className="num">{money(a.totals.spend, currency)}</span>
               <span role="cell" className="num strong">{money(a.totals.cpa.value, currency)}</span>
               <span role="cell"><CpaRange t={a.totals} target={targetCpa} max={max} currency={currency} /></span>
-              <span role="cell"><VerdictTag v={a.verdict} tired={!!a.fatigue} /></span>
+              <span role="cell"><CallTag call={callOf(a)} /></span>
             </div>
           ))}
         </div>
-        <section className="band">
-          <div className="page"><h2>What sells, by {by}</h2><Seg label="Group by" value={by} onChange={setBy} options={[['hook', 'Hook'], ['angle', 'Angle'], ['format', 'Format']]} /></div>
-          <div className="scroll"><table><thead><tr><th>{by === 'hook' ? 'Hook' : by === 'angle' ? 'Angle' : 'Format'}</th><th>Ads</th><th>Spend</th><th>Purchases</th><th>Cost per purchase</th><th className="wide">Likely range</th><th>Call</th></tr></thead>
-            <tbody>{rows.map((r) => <tr key={r.key}><th scope="row">{label(r.key)}</th><td>{r.ads}</td><td>{money(r.totals.spend, currency)}</td><td>{count(r.totals.purchases)}</td><td><b>{money(r.totals.cpa.value, currency)}</b></td><td><CpaRange t={r.totals} target={targetCpa} max={max} currency={currency} /></td><td>{verdictLabel(r.verdict)}</td></tr>)}</tbody></table></div>
-          <p className="fine">Ranges are 90% intervals based on purchase counts. These groups were not tested against each other, so audience and budget differences also play a part.</p>
         </section>
       </div>}
       {importing && <Import onClose={() => setImporting(false)} onDone={(m) => { void reload(); toast(m) }} />}

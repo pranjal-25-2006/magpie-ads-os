@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { renderCreative, RATIOS, type Ratio } from '../src/core/creative.ts'
 import { CTAS, HOOKS, HOOK_LABEL, TEMPLATES, type Cta, type Hook, type Template } from '../src/core/types.ts'
+import { Icon, Swatch } from './ui.tsx'
 import { api, host, send, useApi, type Generation, type Variant } from './client.ts'
 import { plural } from './format.ts'
 import { angleName, Creative, Dialog, Empty, Field, Load, Seg, useAction, useApp } from './ui.tsx'
@@ -50,14 +51,19 @@ function VariantCard({ v, ratio, onChange }: { v: Variant; ratio: Ratio; onChang
   const blocked = v.checks.some((c) => c.level === 'block')
   return (
     <article className={`variant ${v.status}`}>
-      <Creative {...v} brand={brand.name} palette={brand.palette} image={brand.productImage} ratio={ratio} />
-      <div>
-        <p className="copy">{v.body}</p><h3>{v.headline}</h3><p className="fine">{v.rationale}</p>
+      <div className="post" aria-label="How the ad reads in a feed">
+        <p className="post-head"><Swatch name={brand.name} palette={brand.palette} /><span><b>{brand.name}</b><small>Sponsored</small></span></p>
+        <p className="copy">{v.body}</p>
+        <Creative {...v} brand={brand.name} palette={brand.palette} image={brand.productImage} ratio={ratio} />
+        <p className="post-foot"><b>{v.headline}</b><span>{v.cta}</span></p>
+      </div>
+      <div className="post-tools">
+        <p className="fine">{v.rationale}</p>
         {v.checks.map((c) => <p key={c.message} className={`check ${c.level}`}>{c.level === 'block' ? 'Fix: ' : 'Note: '}{c.message}</p>)}
         <p className="row">
           <button className={v.status === 'approved' ? 'on' : 'primary'} disabled={busy || blocked} onClick={() => run(() => patch({ status: v.status === 'approved' ? 'draft' : 'approved' }))}>{v.status === 'approved' ? 'Approved' : 'Approve'}</button>
           <button onClick={() => setEditing(true)}>Edit</button>
-          <button disabled={busy} onClick={() => run(async () => host.save(`${brand.name}-${v.template}-${ratio.replace(':', 'x')}.png`.toLowerCase(), await toPng(renderCreative({ ...v, brand: brand.name, palette: brand.palette, productImage: brand.productImage, art: me.demo ? 'tiffin' : 'box' }, ratio, 'png'), ratio)))}>Image</button>
+          <button disabled={busy} onClick={() => run(async () => host.save(`${brand.name}-${v.template}-${ratio.replace(':', 'x')}.png`.toLowerCase(), await toPng(renderCreative({ ...v, brand: brand.name, palette: brand.palette, productImage: brand.productImage, art: me.demo ? 'tiffin' : 'box' }, ratio, 'png'), ratio)))}><Icon name="download" />Image</button>
           <button className="quiet" onClick={() => navigator.clipboard.writeText(`${v.body}\n\n${v.headline}\n${v.cta}`).then(() => toast('Copied the ad text.'), () => toast('Copying is blocked here. Select the text instead.'))}>Copy text</button>
         </p>{note}
       </div>
@@ -72,7 +78,7 @@ function Set_({ g, ratio, onChange }: { g: Generation; ratio: Ratio; onChange: (
   const { busy, run, note } = useAction()
   const n = g.evidence.competitor.length + g.evidence.own.length
   return (
-    <section className="set">
+    <section className="set panel">
       <header><div><h2>{HOOK_LABEL[g.hook as Hook]} on {angleName(me.brand, g.angle).toLowerCase()}</h2><p>{g.audience && `For ${g.audience.toLowerCase()}. `}{g.engine === 'Claude' ? 'Written by Claude, ' : 'Written '}{new Date(g.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}.</p></div>
         {sure ? <span className="row"><button className="danger" disabled={busy} onClick={() => run(async () => { await api('DELETE', `/studio/${g.id}`); await onChange() })}>Delete these {g.variants.length} ads</button><button className="quiet" onClick={() => setSure(false)}>Keep</button></span> : <button className="quiet" onClick={() => setSure(true)}>Delete set</button>}</header>{note}
       {n > 0 && <details><summary>Based on {plural(n, 'ad')}</summary><ul>
@@ -97,10 +103,11 @@ export function Studio() {
     <>
       <header className="page"><div><h1>Ad studio</h1><p>{me.writer ? 'Claude writes from your facts, your results and the competitor ads that lasted.' : 'Turns your facts, angles and offer into ads you can edit, approve and export.'}</p></div>
         <p className="row"><Seg label="Ad size" value={ratio} onChange={setRatio} options={[['1:1', 'Square'], ['4:5', 'Feed 4:5'], ['9:16', 'Story 9:16']]} />
-          <button disabled={!approved || busy} onClick={() => run(async () => host.save('launch-sheet.csv', await (await send('GET', '/studio/launch-sheet.csv')).blob()))}>Launch sheet ({approved})</button></p></header>
+          <button disabled={!approved || busy} onClick={() => run(async () => host.save('launch-sheet.csv', await (await send('GET', '/studio/launch-sheet.csv')).blob()))}><Icon name="download" />Launch sheet ({approved})</button></p></header>
       <div className="studio">
-        <form className="brief" onSubmit={(e) => { e.preventDefault(); void run(async () => { await api('POST', '/studio/generate', f); await reload() }) }}>
-          <Field label="Hook"><select id="s-hook" value={f.hook} onChange={(e) => setF({ ...f, hook: e.target.value as Hook })}>{HOOKS.map((h) => <option key={h} value={h}>{HOOK_LABEL[h]}</option>)}</select></Field>
+        <form className="brief panel" onSubmit={(e) => { e.preventDefault(); void run(async () => { await api('POST', '/studio/generate', f); await reload() }) }}>
+          <h2>New set</h2>
+          <fieldset className="chips"><legend>Hook</legend>{HOOKS.map((h) => <button type="button" key={h} aria-pressed={f.hook === h} onClick={() => setF({ ...f, hook: h })}>{HOOK_LABEL[h]}</button>)}</fieldset>
           <Field label="Angle"><select id="s-angle" value={f.angle} onChange={(e) => setF({ ...f, angle: e.target.value })}>{brand.angles.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
           <Field label="Audience"><input id="s-audience" list="audiences" maxLength={120} value={f.audience} onChange={(e) => setF({ ...f, audience: e.target.value })} /><datalist id="audiences">{brand.audiences.map((a) => <option key={a} value={a} />)}</datalist></Field>
           {me.writer && <Field label="Direction (optional)"><textarea id="s-direction" rows={3} maxLength={500} placeholder="Set it on a rainy Monday" value={f.direction} onChange={(e) => setF({ ...f, direction: e.target.value })} /></Field>}

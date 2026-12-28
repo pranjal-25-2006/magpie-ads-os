@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Action, AdReport, Cell, Changes, ElementRow, Fatigue, ScoredLibraryAd, Totals } from '../src/core/analysis.ts'
+import type { Action, AdReport, Cell, Changes, ElementRow, Fatigue, RivalTrend, ScoredLibraryAd, Totals } from '../src/core/analysis.ts'
+import type { ScoredReel } from '../src/core/reels.ts'
 import type { Check } from '../src/core/policy.ts'
 import type { Brand, DayMetrics, OwnAd, VariantDraft } from '../src/core/types.ts'
 import type { Competitor } from '../src/api/store.ts'
 import type { Job } from '../src/api/jobs.ts'
 
-export interface Me { email: string; demo: boolean; brand: Brand; writer: string | null; connections: { metaLibrary: boolean; metaAds: boolean }; today: string }
-export interface TodayData { actions: Action[]; week: Totals; previous: Totals; daily: { date: string; spend: number; purchases: number; cpa: number | null }[]; changes: Changes }
+export interface Me { email: string; demo: boolean; brand: Brand; writer: string | null; connections: { metaLibrary: boolean; metaAds: boolean; instagram?: boolean }; today: string }
+export interface DayPoint { date: string; spend: number; purchases: number; cpa: number | null; roas: number | null; ctr: number | null }
+export interface TodayData { days: number; ads: AdReport[]; actions: Action[]; now: Totals; previous: Totals; daily: DayPoint[]; dailyBefore: DayPoint[]; changes: Changes; rivals: RivalTrend[]; reels: ScoredReel[] }
+export interface ReelsData { competitors: Competitor[]; reels: ScoredReel[] }
 export interface LibraryData { competitors: Competitor[]; ads: ScoredLibraryAd[] }
 export interface ResearchData { cells: Cell[]; gaps: Cell[]; proven: ScoredLibraryAd[]; saved: ScoredLibraryAd[] }
 export interface PerformanceData { days: number; ads: AdReport[]; total: Totals; breakdown: Record<'hook' | 'angle' | 'format', ElementRow[]> }

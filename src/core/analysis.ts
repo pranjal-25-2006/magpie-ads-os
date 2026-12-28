@@ -1,6 +1,6 @@
 import { addDays, daysBetween } from './dates.ts'
 import { cpaInterval, proportionZ, ratio, type Interval } from './stats.ts'
-import { HOOKS, HOOK_LABEL, type Angle, type Brand, type DayMetrics, type Hook, type LibraryAd, type OwnAd } from './types.ts'
+import { HOOKS, HOOK_LABEL, type Angle, type Brand, type DayMetrics, type Hook, type LibraryAd, type OwnAd, type Palette } from './types.ts'
 
 // ---------- Competitor ads ----------
 
@@ -38,6 +38,21 @@ export function recentChanges(ads: ScoredLibraryAd[], today: string, window = 7)
     started: ads.filter((a) => a.active && a.startedOn > since),
     stopped: ads.filter((a) => !a.active && a.endedOn! > since),
   }
+}
+
+export interface RivalTrend { id: string; name: string; palette: Palette; live: number; proven: number; started: number; weeks: number[] }
+
+/** How many ads each competitor had live at the end of each of the last weeks, oldest first. */
+export function rivalTrend(ads: ScoredLibraryAd[], rivals: { id: string; name: string; palette: Palette }[], today: string, weeks = 13): RivalTrend[] {
+  return rivals.map(({ id, name, palette }) => {
+    const mine = ads.filter((a) => a.competitorId === id)
+    const liveOn = (d: string) => mine.filter((a) => a.startedOn <= d && (!a.endedOn || a.endedOn >= d)).length
+    return {
+      id, name, palette, live: liveOn(today), proven: mine.filter((a) => a.active && a.proven).length,
+      started: mine.filter((a) => a.startedOn > addDays(today, -30)).length,
+      weeks: Array.from({ length: weeks }, (_, i) => liveOn(addDays(today, -7 * (weeks - 1 - i)))),
+    }
+  }).sort((a, b) => b.live - a.live || b.proven - a.proven)
 }
 
 // ---------- Own performance ----------

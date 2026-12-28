@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { Verdict } from '../src/core/analysis.ts'
+import type { AdReport, Verdict } from '../src/core/analysis.ts'
 import { renderCreative, type Ratio } from '../src/core/creative.ts'
 import { HOOK_LABEL, type Brand, type Hook, type Palette, type Template } from '../src/core/types.ts'
 import type { Me } from './client.ts'
 
-export type View = 'today' | 'competitors' | 'research' | 'performance' | 'studio' | 'settings'
-export interface Seed { hook?: Hook; angle?: string }
+export type View = 'today' | 'competitors' | 'reels' | 'research' | 'performance' | 'studio' | 'settings'
+/** What a screen should open with. `ad` is an ad id to show straight away. */
+export interface Seed { hook?: Hook; angle?: string; ad?: string }
 interface Ctx { me: Me; reloadMe: () => Promise<void>; go: (v: View, seed?: Seed) => void; seed: Seed | null; toast: (message: string, undo?: () => void) => void }
 export const AppContext = createContext<Ctx>(null as never)
 export const useApp = () => useContext(AppContext)
@@ -26,15 +27,26 @@ export function Creative({ headline, cta = 'Shop now', points = [], brand, palet
   return <div className="creative" dangerouslySetInnerHTML={{ __html: svg }} />
 }
 
-const VERDICT: Record<Verdict, [string, string]> = {
-  scale: ['Scale', 'M4 15l6-7 6 7'], keep: ['Keep running', 'M4 10h12'], cut: ['Cut', 'M5 5l10 10M15 5L5 15'], learning: ['Too early', 'M10 5v5l3 3'],
-}
 /** A cheap ad whose clicks are fading needs new creative before it needs more budget, so that call wins. */
-export function VerdictTag({ v, tired }: { v: Verdict; tired?: boolean }) {
-  const [label, icon] = tired && v !== 'cut' ? ['Refresh', 'M15.5 8A6 6 0 1 0 16 11M16 4v4h-4'] : VERDICT[v]
-  return <span className={`verdict ${label === 'Refresh' ? 'refresh' : v}`}><svg viewBox="0 0 20 20" aria-hidden="true"><path d={icon} /></svg>{label}</span>
+export type Call = Verdict | 'refresh'
+export const callOf = (a: Pick<AdReport, 'verdict' | 'fatigue'>): Call => (a.fatigue && a.verdict !== 'cut' ? 'refresh' : a.verdict)
+export const CALL_LABEL: Record<Call, string> = { scale: 'Scale', keep: 'Keep', cut: 'Cut', learning: 'Too early', refresh: 'Refresh' }
+export const CallTag = ({ call }: { call: Call }) => <span className={`call tone-${call}`}>{CALL_LABEL[call]}</span>
+
+const ICONS = {
+  today: 'M4 13h6V4H4zM14 20h6v-9h-6zM4 20h6v-3H4zM14 7h6V4h-6z', performance: 'M4 20V4M4 20h16M8 15l4-5 3 3 5-7',
+  competitors: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 20c1-4 4-6 8-6s7 2 8 6', reels: 'M5 4h14v16H5zM10.5 9v6l5-3z', research: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM16.5 13.5v6M13.5 16.5h6',
+  studio: 'M4 20l1-5L16 4l4 4L9 19zM13 7l4 4', settings: 'M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4', plus: 'M12 5v14M5 12h14', close: 'M6 6l12 12M18 6L6 18',
+  download: 'M12 4v11M7 11l5 5 5-5M5 20h14', upload: 'M12 16V5M7 9l5-5 5 5M5 20h14', star: 'M12 4l2.4 5 5.6.7-4.1 3.8 1.1 5.5-5-2.7-5 2.7 1.1-5.5L4 9.7 9.6 9z', sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5', moon: 'M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10z',
+  help: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 16.8v.1', out: 'M14 4h5v16h-5M4 12h10M10 8l4 4-4 4', heart: 'M12 20S4 15 4 9.5A4 4 0 0 1 12 8a4 4 0 0 1 8 1.5C20 15 12 20 12 20z', comment: 'M4 5h16v11H10l-4 4v-4H4z',
+} as const
+export const Icon = ({ name }: { name: keyof typeof ICONS }) => <svg className="ico" viewBox="0 0 24 24" aria-hidden="true"><path d={ICONS[name]} /></svg>
+
+export const Swatch = ({ name, palette }: { name: string; palette: Palette }) => <span className="swatch" style={{ background: palette.ink, color: palette.ground }} aria-hidden="true">{name.slice(0, 1).toUpperCase()}</span>
+
+export function Panel({ title, sub, action, className = '', children }: { title: string; sub?: string; action?: ReactNode; className?: string; children: ReactNode }) {
+  return <section className={`panel ${className}`}><header><div><h2>{title}</h2>{sub && <p>{sub}</p>}</div>{action}</header>{children}</section>
 }
-export const verdictLabel = (v: Verdict) => VERDICT[v][0]
 
 export const Dna = ({ hook, angle, format, brand }: { hook: Hook; angle: string; format?: string; brand: Brand }) => (
   <span className="dna">{HOOK_LABEL[hook]}, {angleName(brand, angle).toLowerCase()}{format ? `, ${format.toLowerCase()}` : ''}</span>

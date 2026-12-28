@@ -26,9 +26,9 @@ const db = await openDb()
 await migrate(db)
 
 const meta = env.META_ACCESS_TOKEN
-  ? new MetaClient({ token: env.META_ACCESS_TOKEN, adAccountId: env.META_AD_ACCOUNT_ID, version: env.META_API_VERSION ?? 'v26.0' })
+  ? new MetaClient({ token: env.META_ACCESS_TOKEN, adAccountId: env.META_AD_ACCOUNT_ID, igUserId: env.META_IG_USER_ID, version: env.META_API_VERSION ?? 'v26.0' })
   : null
-const kinds: JobKind[] = meta ? ['library', ...(env.META_AD_ACCOUNT_ID ? ['performance' as const] : [])] : []
+const kinds: JobKind[] = meta ? ['library', ...(env.META_AD_ACCOUNT_ID ? ['performance' as const] : []), ...(env.META_IG_USER_ID ? ['reels' as const] : [])] : []
 const writer = env.ANTHROPIC_API_KEY ? claudeWriter(env.CLAUDE_MODEL ?? 'claude-opus-5-6') : null
 
 // The queue is read when a job is added and when one is next due, never on a short poll:
@@ -68,7 +68,7 @@ setInterval(upkeep, 6 * 3_600_000)
 const api = createApp({
   db,
   writer: () => writer,
-  connections: { metaLibrary: !!meta, metaAds: !!meta && !!env.META_AD_ACCOUNT_ID },
+  connections: { metaLibrary: !!meta, metaAds: !!meta && !!env.META_AD_ACCOUNT_ID, instagram: !!meta && !!env.META_IG_USER_ID },
   secureCookies: env.NODE_ENV === 'production',
   allowSignup: env.ALLOW_SIGNUP !== 'false',
   // Trust the proxy's header only when told there is one; otherwise any caller could fake an address.

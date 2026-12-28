@@ -1,11 +1,12 @@
 import type { ImportedDay } from '../core/csv.ts'
+import { reelKey, type ReelInput } from '../core/reels.ts'
 import type { Format } from '../core/types.ts'
 
 export class MetaError extends Error {
-  constructor(message: string, public retryable: boolean) { super(message) }
+  constructor(message: string, public retryable: boolean, public missing = false) { super(message) }
 }
 
-export interface MetaConfig { token: string; adAccountId?: string; version: string; fetch?: typeof fetch; base?: string }
+export interface MetaConfig { token: string; adAccountId?: string; igUserId?: string; version: string; fetch?: typeof fetch; base?: string }
 
 export interface ArchivedAd {
   externalId: string; headline: string; body: string; format: Format
@@ -15,28 +16,45 @@ export interface ArchivedAd {
 // Graph error codes for throttling and temporary faults.
 const RETRYABLE = new Set([1, 2, 4, 17, 32, 341, 613, 80000, 80003, 80004])
 
-/** Thin client for the two Graph endpoints this app reads. It never writes to an ad account. */
+/** Thin client for the three Graph endpoints this app reads. It never writes to an ad account. */
 export class MetaClient {
   private base: string
   constructor(private cfg: MetaConfig) { this.base = cfg.base ?? 'https://graph.facebook.com' }
+
+  private async request(url: URL): Promise<Record<string, unknown>> {
+    let res: Response
+    try {
+      res = await (this.cfg.fetch ?? fetch)(url, { headers: { Authorization: `Bearer ${this.cfg.token}` }, signal: AbortSignal.timeout(30_000) })
+    } catch {
+      throw new MetaError('Could not reach Meta.', true)
+    }
+    const json = await res.json().catch(() => null) as { error?: { message: string; code: number; error_subcode?: number } } | null
+    if (!res.ok || !json || json.error) {
+      const code = json?.error?.code ?? 0
+      if (code === 190) throw new MetaError('Meta rejected the access token. Create a new one and update META_ACCESS_TOKEN.', false)
+      throw new MetaError(`Meta: ${json?.error?.message ?? `HTTP ${res.status}`}`, RETRYABLE.has(code) || res.status >= 500, code === 110 || json?.error?.error_subcode === 2207013)
+    }
+    return json
+  }
+
+  /** The newest posts of a public Instagram business or creator account, reels only. Meta does not provide transcripts. */
+  async reels(handle: string): Promise<ReelInput[]> {
+    if (!this.cfg.igUserId) throw new MetaError('Set META_IG_USER_ID to read reels.', false)
+    if (!/^[a-z0-9._]{1,30}$/i.test(handle)) throw new MetaError(`"${handle}" is not an Instagram handle.`, false, true)
+    const url = new URL(`${this.base}/${this.cfg.version}/${this.cfg.igUserId}`)
+    url.searchParams.set('fields', `business_discovery.username(${handle}){media.limit(50){id,caption,permalink,timestamp,media_product_type,view_count,like_count,comments_count}}`)
+    const json = await this.request(url) as { business_discovery?: { media?: { data?: { id: string; caption?: string; permalink?: string; timestamp: string; media_product_type?: string; view_count?: number; like_count?: number; comments_count?: number }[] } } }
+    return (json.business_discovery?.media?.data ?? []).filter((m) => m.media_product_type === 'REELS').map((m) => {
+      const reel = { permalink: m.permalink ?? null, postedOn: m.timestamp.slice(0, 10), caption: m.caption ?? '', transcript: '', views: m.view_count ?? null, likes: m.like_count ?? null, comments: m.comments_count ?? null }
+      return { ...reel, externalId: reelKey(reel) }
+    })
+  }
 
   private async *pages<T>(path: string, params: Record<string, string>, maxPages = 40): AsyncGenerator<T[]> {
     let url: URL | null = new URL(`${this.base}/${this.cfg.version}/${path}`)
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v)
     for (let page = 0; url && page < maxPages; page++) {
-      let res: Response
-      try {
-        res = await (this.cfg.fetch ?? fetch)(url, { headers: { Authorization: `Bearer ${this.cfg.token}` }, signal: AbortSignal.timeout(30_000) })
-      } catch {
-        throw new MetaError('Could not reach Meta.', true)
-      }
-      const json = await res.json().catch(() => null) as
-        { data?: T[]; paging?: { next?: string }; error?: { message: string; code: number } } | null
-      if (!res.ok || !json || json.error) {
-        const code = json?.error?.code ?? 0
-        if (code === 190) throw new MetaError('Meta rejected the access token. Create a new one and update META_ACCESS_TOKEN.', false)
-        throw new MetaError(`Meta: ${json?.error?.message ?? `HTTP ${res.status}`}`, RETRYABLE.has(code) || res.status >= 500)
-      }
+      const json = await this.request(url) as { data?: T[]; paging?: { next?: string } }
       yield json.data ?? []
       url = json.paging?.next ? new URL(json.paging.next) : null
       // Follow Meta's cursor, but only on the same host, and keep the token out of the URL.

@@ -6,3 +6,4 @@ export const pct = (n: number | null, digits = 1) => (n === null ? 'n/a' : `${(n
 export const count = (n: number) => new Intl.NumberFormat('en-IN').format(Math.round(n))
 export const day = (iso: string) => new Date(iso + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })
 export const plural = (n: number, one: string, many = one + 's') => `${count(n)} ${n === 1 ? one : many}`
+export const short = (n: number | null) => (n === null ? 'n/a' : new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n))

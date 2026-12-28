@@ -22,6 +22,7 @@ export function SignIn({ onDone }: { onDone: () => Promise<void> }) {
       <section>
         <p className="mark"><Logo />Magpie</p>
         <h1>See which ads your rivals keep paying for. Then make a better one.</h1>
+        <p className="lede">Competitor ads and reels, your own results, and an ad studio, in one place.</p>
         <button className="primary big" disabled={busy} onClick={() => enter('/auth/demo', {})}>Open the demo workspace</button>
         <form onSubmit={(e) => { e.preventDefault(); void enter(`/auth/${mode}`, { email, password }) }}>
           <h2>{mode === 'login' ? 'Sign in' : 'Create an account'}</h2>

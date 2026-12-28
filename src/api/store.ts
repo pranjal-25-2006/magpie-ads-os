@@ -1,6 +1,7 @@
 import { classify } from '../core/classify.ts'
 import type { ImportedDay } from '../core/csv.ts'
 import type { Brand, DayMetrics, Format, LibraryAd, OwnAd, Palette } from '../core/types.ts'
+import type { Reel, ReelInput } from '../core/reels.ts'
 import type { Db, Queries } from './db.ts'
 import type { ArchivedAd } from './meta.ts'
 
@@ -18,10 +19,10 @@ export async function workspaceOf(db: Queries, userId: string): Promise<Workspac
   return w && { ...w, brand: { ...EMPTY_BRAND, ...w.brand } }
 }
 
-export interface Competitor { id: string; name: string; pageId: string | null; country: string; palette: Palette; syncedAt: string | null }
+export interface Competitor { id: string; name: string; pageId: string | null; handle: string | null; country: string; palette: Palette; syncedAt: string | null }
 
 export const competitors = (db: Queries, ws: string) =>
-  db.all<Competitor>('SELECT id, name, page_id AS "pageId", country, palette, synced_at AS "syncedAt" FROM competitors WHERE ws = $1 ORDER BY name', ws)
+  db.all<Competitor>('SELECT id, name, page_id AS "pageId", handle, country, palette, synced_at AS "syncedAt" FROM competitors WHERE ws = $1 ORDER BY name', ws)
 
 export const libraryAds = (db: Queries, ws: string) =>
   db.all<LibraryAd>(`SELECT l.id, l.competitor_id AS "competitorId", c.name AS competitor, c.palette, l.headline, l.body, l.cta, l.hook, l.angle, l.format, l.evidence,
@@ -49,6 +50,43 @@ export async function upsertLibrary(db: Queries, ws: string, brand: Brand, compe
     RETURNING xmax = 0 AS added`, ws, competitorId, JSON.stringify(rows))
   const added = out.filter((r) => r.added).length
   return { added, updated: out.length - added }
+}
+
+const readReel = (caption: string, transcript: string, brand: Brand) => {
+  // The spoken words carry the hook. The caption often only carries hashtags.
+  const { hook, angle } = classify('', `${transcript}\n${caption}`.trim(), brand.angles)
+  return { hook, angle }
+}
+
+export const reels = (db: Queries, ws: string) =>
+  db.all<Reel>(`SELECT r.id, r.competitor_id AS "competitorId", c.name AS competitor, c.handle, c.palette, r.external_id AS "externalId", r.permalink, r.posted_on AS "postedOn",
+    r.caption, r.transcript, r.views, r.likes, r.comments, r.hook, r.angle, r.saved, r.note FROM reels r JOIN competitors c ON c.id = r.competitor_id WHERE r.ws = $1`, ws)
+
+/** Inserts or refreshes reels. Counts move on, while a transcript, note or saved flag is never wiped by a source that lacks it. */
+export async function upsertReels(db: Queries, ws: string, brand: Brand, competitorId: string, input: ReelInput[]): Promise<{ added: number; updated: number }> {
+  const rows = [...new Map(input.map((r) => [r.externalId, r])).values()].map((r) => ({
+    id: uid(), external_id: r.externalId, permalink: r.permalink, posted_on: r.postedOn, caption: r.caption, transcript: r.transcript,
+    views: r.views, likes: r.likes, comments: r.comments, ...readReel(r.caption, r.transcript, brand),
+  }))
+  const out = await db.all<{ added: boolean }>(`INSERT INTO reels AS o (id, ws, competitor_id, external_id, permalink, posted_on, caption, transcript, views, likes, comments, hook, angle)
+    SELECT x.id, $1, $2, x.external_id, x.permalink, x.posted_on, x.caption, x.transcript, x.views, x.likes, x.comments, x.hook, x.angle
+    FROM jsonb_to_recordset($3::jsonb) AS x(id uuid, external_id text, permalink text, posted_on date, caption text, transcript text, views integer, likes integer, comments integer, hook text, angle text)
+    ON CONFLICT (competitor_id, external_id) DO UPDATE SET caption = excluded.caption, permalink = coalesce(excluded.permalink, o.permalink),
+      views = coalesce(excluded.views, o.views), likes = coalesce(excluded.likes, o.likes), comments = coalesce(excluded.comments, o.comments),
+      transcript = CASE WHEN excluded.transcript <> '' THEN excluded.transcript ELSE o.transcript END,
+      hook = CASE WHEN excluded.transcript = '' AND o.transcript <> '' THEN o.hook ELSE excluded.hook END,
+      angle = CASE WHEN excluded.transcript = '' AND o.transcript <> '' THEN o.angle ELSE excluded.angle END
+    RETURNING xmax = 0 AS added`, ws, competitorId, JSON.stringify(rows))
+  const added = out.filter((r) => r.added).length
+  return { added, updated: out.length - added }
+}
+
+export async function setTranscript(db: Queries, ws: string, brand: Brand, id: string, transcript: string): Promise<boolean> {
+  const r = await db.get<{ caption: string }>('SELECT caption FROM reels WHERE id = $1 AND ws = $2', id, ws)
+  if (!r) return false
+  const { hook, angle } = readReel(r.caption, transcript, brand)
+  await db.run('UPDATE reels SET transcript = $1, hook = $2, angle = $3 WHERE id = $4', transcript, hook, angle, id)
+  return true
 }
 
 export const ownAds = (db: Queries, ws: string) =>
@@ -99,6 +137,9 @@ export async function reclassify(db: Queries, ws: string, brand: Brand): Promise
   const library = (await db.all<{ id: string; headline: string; body: string }>('SELECT id, headline, body FROM library_ads WHERE ws = $1', ws))
     .map((a) => { const { hook, angle, evidence } = classify(a.headline, a.body, brand.angles); return { id: a.id, hook, angle, evidence } })
   await db.run('UPDATE library_ads l SET hook = x.hook, angle = x.angle, evidence = x.evidence FROM jsonb_to_recordset($1::jsonb) AS x(id uuid, hook text, angle text, evidence jsonb) WHERE l.id = x.id', JSON.stringify(library))
+  const posts = (await db.all<{ id: string; caption: string; transcript: string }>('SELECT id, caption, transcript FROM reels WHERE ws = $1', ws))
+    .map((r) => ({ id: r.id, ...readReel(r.caption, r.transcript, brand) }))
+  await db.run('UPDATE reels r SET hook = x.hook, angle = x.angle FROM jsonb_to_recordset($1::jsonb) AS x(id uuid, hook text, angle text) WHERE r.id = x.id', JSON.stringify(posts))
   const own = (await db.all<{ id: string; name: string; headline: string; body: string }>('SELECT id, name, headline, body FROM own_ads WHERE ws = $1 AND NOT dna_locked', ws))
     .map((a) => { const { hook, angle } = classify(a.headline || a.name, a.body, brand.angles); return { id: a.id, hook, angle } })
   await db.run('UPDATE own_ads o SET hook = x.hook, angle = x.angle FROM jsonb_to_recordset($1::jsonb) AS x(id uuid, hook text, angle text) WHERE o.id = x.id', JSON.stringify(own))

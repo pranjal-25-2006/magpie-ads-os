@@ -4,11 +4,12 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
 import { secureHeaders } from 'hono/secure-headers'
 import { z } from 'zod'
-import { breakdown, fatigue, gapMap, nextActions, recentChanges, reportAds, scoreLibrary, topGaps, total } from '../core/analysis.ts'
+import { breakdown, fatigue, gapMap, nextActions, recentChanges, reportAds, rivalTrend, scoreLibrary, topGaps, total } from '../core/analysis.ts'
 import { composeFromTemplates, explain, teardownPrompt, teardownSchema, variantsPrompt, variantsSchema, type Prompt, type Teardown } from '../core/compose.ts'
 import { renderCreative, RATIOS, type Ratio } from '../core/creative.ts'
 import { ImportError, parseCsv, parsePerformanceCsv, toCsv } from '../core/csv.ts'
 import { addDays, isDay, isoDay } from '../core/dates.ts'
+import { cleanHandle, parseReelsCsv, reelKey, scoreReels } from '../core/reels.ts'
 import { checkCopy } from '../core/policy.ts'
 import { CTAS, FORMATS, HOOKS, HOOK_LABEL, TEMPLATES, type Brand, type VariantDraft } from '../core/types.ts'
 import { seedDemo } from '../demo/seed.ts'
@@ -24,7 +25,7 @@ export class WriterError extends Error {}
 export interface Deps {
   db: Db
   writer: () => Writer | null
-  connections: { metaLibrary: boolean; metaAds: boolean }
+  connections: { metaLibrary: boolean; metaAds: boolean; instagram?: boolean }
   now?: () => Date
   secureCookies?: boolean
   clientIp?: (c: Context) => string
@@ -162,6 +163,7 @@ export function createApp(deps: Deps) {
     const [ads, metrics] = await Promise.all([store.ownAds(db, ws.id), store.metricsByAd(db, ws.id)])
     return { metrics, over: (days: number) => reportAds(ads, metrics, ws.brand, addDays(today(), -days - 1), addDays(today(), -1)) }
   }
+  const windowDays = (c: Context, fallback: '14' | '30') => z.enum(['7', '14', '30', '60']).catch(fallback).transform(Number).parse(c.req.query('days'))
   const useWriter = (ws: store.Workspace) => {
     const w = deps.writer()
     if (w && !aiLimit.allow(ws.id)) throw new HTTPException(429, { message: 'You have used this hour\'s Claude requests. Try again later.' })
@@ -187,19 +189,21 @@ export function createApp(deps: Deps) {
   app.get('/today', async (c) => {
     const ws = c.get('ws')
     const t = today()
-    const [lib, own, dismissed] = await Promise.all([library(ws), results(ws), db.all<{ key: string }>('SELECT key FROM dismissals WHERE ws = $1 AND until > $2', ws.id, t)])
-    const rep = own.over(14)
+    const days = windowDays(c, '14')
+    const [lib, own, posts, rivals, dismissed] = await Promise.all([library(ws), results(ws), store.reels(db, ws.id), store.competitors(db, ws.id), db.all<{ key: string }>('SELECT key FROM dismissals WHERE ws = $1 AND until > $2', ws.id, t)])
+    const ads = own.over(days)
     const cells = gapMap(lib, own.over(60), ws.brand.angles, ws.brand.targetCpa)
     const hidden = new Set(dismissed.map((d) => d.key))
-    const all = [...own.metrics.values()].flat()
-    const between = (from: number, to: number) => all.filter((d) => d.date >= addDays(t, -from) && d.date <= addDays(t, -to))
-    const byDay = Map.groupBy(between(45, 1), (d) => d.date)
+    const byDay = Map.groupBy([...own.metrics.values()].flat(), (d) => d.date)
+    // Every day gets a row, so a gap in delivery shows as a gap and the two periods line up.
+    const period = (back: number) => Array.from({ length: days }, (_, i) => addDays(t, -back - days + i))
+    const pool = (dates: string[]) => total(dates.flatMap((d) => byDay.get(d) ?? []))
+    const daily = (dates: string[]) => dates.map((date) => { const x = pool([date]); return { date, spend: x.spend, purchases: x.purchases, cpa: x.cpa.value, roas: x.roas, ctr: x.ctr } })
     return c.json({
-      actions: nextActions(rep, cells, ws.brand, 14).filter((a) => !hidden.has(a.key)),
-      week: total(between(7, 1)),
-      previous: total(between(14, 8)),
-      daily: [...byDay].sort(([a], [b]) => a.localeCompare(b)).map(([date, d]) => { const x = total(d); return { date, spend: x.spend, purchases: x.purchases, cpa: x.cpa.value } }),
-      changes: recentChanges(lib, t),
+      days, ads, actions: nextActions(ads, cells, ws.brand, days).filter((a) => !hidden.has(a.key)),
+      now: pool(period(0)), previous: pool(period(days)), daily: daily(period(0)), dailyBefore: daily(period(days)),
+      changes: recentChanges(lib, t), rivals: rivalTrend(lib, rivals, t),
+      reels: scoreReels(posts).filter((r) => (r.lift ?? 0) > 1 && r.postedOn > addDays(t, -60)).sort((x, y) => y.lift! - x.lift!).slice(0, 4),
     })
   })
 
@@ -222,20 +226,26 @@ export function createApp(deps: Deps) {
     return c.json({ competitors, ads })
   })
 
+  const handle = z.string().transform(cleanHandle).pipe(z.string().regex(/^[a-z0-9._]{1,30}$/, 'That is not an Instagram handle.')).nullable()
+  const pageId = z.string().regex(/^\d{5,25}$/, 'A page ID is digits only.').nullable()
   const competitorInput = z.object({
-    name: short(60).min(1), pageId: z.string().regex(/^\d{5,25}$/, 'A page ID is digits only.').nullable(),
-    country: z.string().regex(/^[A-Z]{2}$/), palette: palette.optional(),
+    name: short(60).min(1), pageId,
+    handle: handle.default(null), country: z.string().regex(/^[A-Z]{2}$/), palette: palette.optional(),
   })
   const COLOURS = [['#2f6fd0', '#10213f', '#ffd54a'], ['#e9785a', '#3b1712', '#fff1d6'], ['#3a8f6b', '#0f2c20', '#ffe27a'], ['#cfd5da', '#22282d', '#e24b4b'], ['#7a5bb5', '#22143d', '#ffc857']]
-  app.post('/competitors', async (c) => {
-    const ws = c.get('ws')
-    const input = await read(c, competitorInput)
+  const addCompetitor = async (ws: store.Workspace, input: { name: string; pageId: string | null; handle: string | null; country: string; palette?: Brand['palette'] }) => {
     const count = (await store.competitors(db, ws.id)).length
     if (count >= 25) throw new HTTPException(400, { message: 'You can track up to 25 competitors.' })
     const [ground, ink, accent] = COLOURS[count % COLOURS.length]
     const id = store.uid()
-    await db.run('INSERT INTO competitors (id, ws, name, page_id, country, palette) VALUES ($1, $2, $3, $4, $5, $6::jsonb)', id, ws.id, input.name, input.pageId, input.country, JSON.stringify(input.palette ?? { ground, ink, accent }))
-    return c.json({ id }, 201)
+    await db.run('INSERT INTO competitors (id, ws, name, page_id, handle, country, palette) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)', id, ws.id, input.name, input.pageId, input.handle, input.country, JSON.stringify(input.palette ?? { ground, ink, accent }))
+    return id
+  }
+  app.post('/competitors', async (c) => c.json({ id: await addCompetitor(c.get('ws'), await read(c, competitorInput)) }, 201))
+  app.patch('/competitors/:id', async (c) => {
+    const p = await read(c, z.object({ pageId, handle }))
+    if (!await db.run('UPDATE competitors SET page_id = $1, handle = $2 WHERE id = $3 AND ws = $4', p.pageId, p.handle, c.req.param('id'), c.get('ws').id)) throw notFound('Competitor')
+    return c.json({ ok: true })
   })
   app.delete('/competitors/:id', async (c) => {
     if (!await db.run('DELETE FROM competitors WHERE id = $1 AND ws = $2', c.req.param('id'), c.get('ws').id)) throw notFound('Competitor')
@@ -289,12 +299,68 @@ export function createApp(deps: Deps) {
     return c.json({ cells, gaps: topGaps(cells), proven: lib.filter((a) => a.proven), saved: lib.filter((a) => a.saved) })
   })
 
+  // ---------- Reels ----------
+
+  app.get('/reels', async (c) => {
+    const ws = c.get('ws')
+    const [competitors, reels] = await Promise.all([store.competitors(db, ws.id), store.reels(db, ws.id)])
+    return c.json({ competitors, reels: scoreReels(reels) })
+  })
+
+  const views = z.number().int().min(0).max(2e9).nullable()
+  app.post('/reels', async (c) => {
+    const ws = c.get('ws')
+    const { competitorId, reel } = await read(c, z.object({ competitorId: z.string(), reel: z.object({
+      permalink: z.string().trim().max(500).regex(/^https?:\/\//i, 'Paste the full link, starting with https.').nullable(), postedOn: z.string().refine(isDay, 'Use a YYYY-MM-DD date.'),
+      caption: short(5000), transcript: short(20_000), views, likes: views, comments: views,
+    }).refine((r) => r.caption || r.transcript, 'Add the caption or what is said.') }))
+    if (!(await store.competitors(db, ws.id)).some((x) => x.id === competitorId)) throw notFound('Competitor')
+    if (reel.postedOn > today()) throw new HTTPException(400, { message: 'The date is in the future.' })
+    await store.upsertReels(db, ws.id, ws.brand, competitorId, [{ ...reel, externalId: reelKey(reel) }])
+    return c.json({ ok: true }, 201)
+  })
+  app.patch('/reels/:id', async (c) => {
+    const ws = c.get('ws')
+    const p = await read(c, z.object({ saved: z.boolean().optional(), note: short(1000).optional(), transcript: short(20_000).optional() }))
+    if (!await db.run('UPDATE reels SET saved = coalesce($1::boolean, saved), note = coalesce($2::text, note) WHERE id = $3 AND ws = $4', p.saved ?? null, p.note ?? null, c.req.param('id'), ws.id)) throw notFound('Reel')
+    if (p.transcript !== undefined) await store.setTranscript(db, ws.id, ws.brand, c.req.param('id'), p.transcript)
+    return c.json({ ok: true })
+  })
+  app.post('/reels/import', async (c) => {
+    const ws = c.get('ws')
+    const rows = parseReelsCsv((await read(c, z.object({ csv: z.string().min(1) }))).csv)
+    if (!rows.length) throw new ImportError('The file has a header but no rows.')
+    const known = await store.competitors(db, ws.id)
+    const groups = Map.groupBy(rows, (r) => {
+      const hit = known.find((k) => (r.handle && k.handle === r.handle) || k.name.toLowerCase() === r.brand.toLowerCase())
+      return hit?.id ?? `new:${r.brand.toLowerCase()}`
+    })
+    const fresh = [...groups.keys()].filter((k) => k.startsWith('new:')).length
+    if (known.length + fresh > 25) throw new HTTPException(400, { message: 'This file would take you past 25 competitors.' })
+    let added = 0
+    for (const [key, list] of groups) {
+      const parsed = handle.safeParse(list.find((r) => r.handle)?.handle ?? null)
+      const id = key.startsWith('new:') ? await addCompetitor(ws, { name: list[0].brand, pageId: null, handle: parsed.success ? parsed.data : null, country: 'IE' }) : key
+      added += (await store.upsertReels(db, ws.id, ws.brand, id, list)).added
+    }
+    return c.json({ added, updated: rows.length - added, brands: groups.size })
+  })
+  app.get('/reels.csv', async (c) => {
+    const ws = c.get('ws')
+    const angle = (id: string) => ws.brand.angles.find((a) => a.id === id)?.name ?? id
+    c.header('Content-Type', 'text/csv; charset=utf-8')
+    c.header('Content-Disposition', 'attachment; filename="reels.csv"')
+    return c.body(toCsv([
+      ['Brand name', 'Handle', 'Upload date', 'Views', 'Likes', 'Comments', 'Engagement rate', 'Times usual views', 'Hook', 'Angle', 'Caption', 'Transcript', 'Link'],
+      ...scoreReels(await store.reels(db, ws.id)).map((r) => [r.competitor, r.handle ?? '', r.postedOn, r.views ?? '', r.likes ?? '', r.comments ?? '', r.engagement?.toFixed(4) ?? '', r.lift?.toFixed(1) ?? '', HOOK_LABEL[r.hook], angle(r.angle), r.caption, r.transcript, r.permalink ?? '']),
+    ]))
+  })
+
   // ---------- Performance ----------
 
-  const windowDays = (c: Context) => z.enum(['7', '14', '30', '60']).catch('30').transform(Number).parse(c.req.query('days'))
   app.get('/performance', async (c) => {
     const ws = c.get('ws')
-    const days = windowDays(c)
+    const days = windowDays(c, '30')
     const ads = (await results(ws)).over(days)
     const target = ws.brand.targetCpa
     return c.json({

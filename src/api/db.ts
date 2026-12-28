@@ -62,6 +62,16 @@ CREATE INDEX jobs_ws ON jobs (ws, created_at DESC);
 -- At most one open job of a kind per workspace, enforced here so two requests cannot race past a check.
 CREATE UNIQUE INDEX jobs_open ON jobs (ws, kind) WHERE status IN ('queued', 'running');
 CREATE TABLE dismissals (ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE, key text NOT NULL, until date NOT NULL, PRIMARY KEY (ws, key));
+`, `
+ALTER TABLE competitors ADD COLUMN handle text;
+CREATE TABLE reels (
+  id uuid PRIMARY KEY, ws uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+  competitor_id uuid NOT NULL REFERENCES competitors ON DELETE CASCADE,
+  external_id text NOT NULL, permalink text, posted_on date NOT NULL, caption text NOT NULL, transcript text NOT NULL DEFAULT '',
+  views integer, likes integer, comments integer, hook text NOT NULL, angle text NOT NULL,
+  saved boolean NOT NULL DEFAULT false, note text NOT NULL DEFAULT '',
+  UNIQUE (competitor_id, external_id));
+CREATE INDEX reels_ws ON reels (ws, posted_on DESC);
 `]
 
 /** Brings the schema up to date. The lock keeps two servers starting together from both applying a step. */
