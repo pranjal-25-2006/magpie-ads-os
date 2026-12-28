@@ -22,7 +22,7 @@ function LiftChart({ reels, onOpen }: { reels: ScoredReel[]; onOpen: (id: string
   const px = (r: ScoredReel) => Math.min(W - R - 60, Math.max(L + 60, x(Date.parse(r.postedOn))))
   // Best first; a label that would run into one already placed is left to the hover text.
   const best = [...pts].sort((a, b) => b.lift! - a.lift!).filter((r) => r.breakout)
-    .reduce<ScoredReel[]>((kept, r) => (kept.some((k) => Math.abs(px(k) - px(r)) < 124 && Math.abs(y(k.lift!) - y(r.lift!)) < 34) ? kept : [...kept, r]), [])
+    .reduce<ScoredReel[]>((kept, r) => (kept.some((k) => Math.abs(px(k) - px(r)) < 104 && Math.abs(y(k.lift!) - y(r.lift!)) < 34) ? kept : [...kept, r]), [])
   return (
     <div className="chart lift" ref={ref} style={{ height: H }}>
       <svg width={W} height={H} aria-hidden="true">

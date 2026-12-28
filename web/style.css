@@ -171,13 +171,14 @@ button.card:hover .creative,button.card:focus-visible .creative{outline:3px soli
 .blip{position:absolute;width:26px;height:26px;min-height:0;margin:-13px 0 0 -13px;padding:0;border:0;background:none;border-radius:50%}.blip::before{content:'';width:12px;height:12px;border-radius:50%;background:var(--learning);box-shadow:0 0 0 2px var(--panel)}.blip.hot::before{width:18px;height:18px;background:var(--data)}
 .chart>svg .point-label{fill:var(--ink);font-weight:600}
 table.data thead th{border-color:var(--line)}
-.reels-table{min-width:1080px}.reels-table thead{background:var(--fill)}.reels-table :is(th,td):first-child{padding-left:22px}
+.reels-table{min-width:1060px}.reels-table thead{background:var(--fill)}.reels-table :is(th,td):first-child{padding-left:22px}
 .reels-table thead button{min-height:28px;padding:0;border:0;background:none;color:inherit;font-size:inherit;gap:5px}.reels-table thead button:hover{color:var(--ink)}.reels-table thead i{font-style:normal;opacity:.6}.reels-table thead [aria-sort$=ending]{color:var(--ink)}
 .reels-table tbody tr{cursor:pointer}.reels-table tbody tr:hover{background:var(--fill)}
 .brand-cell{display:flex;align-items:center;gap:11px}
 .liftbar{display:grid;gap:5px;width:92px}.liftbar>i{height:5px;border-radius:3px;background:light-dark(#dfe2dd,#29313a)}.liftbar i i{display:block;height:5px;border-radius:3px;background:var(--learning)}.liftbar.hot b{color:var(--data)}.liftbar.hot i i{background:var(--data)}
 .eng{display:grid;min-width:122px}.eng small{display:flex;align-items:center;gap:4px}.eng .ico{width:14px;height:14px}.eng .ico:nth-of-type(2){margin-left:6px}
 .reels-table td.words{white-space:normal;width:24%;min-width:200px;line-height:1.4}.words .link{font-weight:600}.words p{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--soft);font-size:14px}
+.reels-table td:last-child{white-space:normal;min-width:110px;padding-right:22px}
 .facts{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:18px!important}.facts dd{font-size:28px;font-weight:750;letter-spacing:-.03em;line-height:1.15}
 
 /* Research */
